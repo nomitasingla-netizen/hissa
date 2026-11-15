@@ -553,6 +553,7 @@ def macd_coil_cached(ticker: str, timeframe: str) -> dict | None:
     spread_atr = (base["macd"] - base["signal"]).abs() / base["atr"]
     base_coil = (zero_atr <= 0.35) & (spread_atr <= 0.12)
     coil_days = int(base_coil.sum())
+    overlap_bars = int((spread_atr <= 0.12).sum())
 
     zero_score = (1 - zero_atr / 0.35).clip(0, 1).mean() * 100
     spread_score = (1 - spread_atr / 0.12).clip(0, 1).mean() * 100
@@ -585,21 +586,23 @@ def macd_coil_cached(ticker: str, timeframe: str) -> dict | None:
     return {
         "score": score,
         "coil_days": coil_days,
+        "overlap_bars": overlap_bars,
         "status": status,
         "detail": (
             f"{status} | {'Near 0' if current_near_zero else 'Away from 0'} "
-            f"| Base {coil_days}/8"),
+            f"| Base {coil_days}/8 | Overlap {overlap_bars}/8"),
         "display": (
             f"{score} | {status} | {'Near 0' if current_near_zero else 'Away from 0'} "
-            f"| Base {coil_days}/8"),
+            f"| Base {coil_days}/8 | Overlap {overlap_bars}/8"),
     }
 
 
 MACD_REVERSAL_STATUS_RANK = {
     "Reversal up-cross confirmed": 4,
-    "Histogram turning - await cross": 3,
-    "Up-cross - momentum fading": 2,
+    "Up-cross - momentum fading": 3,
+    "Up-cross above zero": 2,
     "Up-cross aged over 10 bars": 2,
+    "Histogram turning - await cross": 1,
     "No reversal confirmation": 1,
 }
 
@@ -612,21 +615,31 @@ def macd_reversal_cached(ticker: str, timeframe: str,
     Unlike the near-zero coil score, a cross well below zero is not penalised:
     after a downtrend MACD is normally negative, and a bullish cross below the
     zero line is the classic early reversal signal. Points: MACD above its signal
-    after an up-cross within the latest 3 bars (35) or 11 bars (25), histogram
-    positive and rising (20, or 10 for one of the two), histogram rising for 3+ bars (15), lower-timeframe MACD above its
-    signal (15) and the cross happening below zero (15).
+    after an up-cross within the latest 3 bars (30) or 11 bars (20), histogram
+    positive and rising (20, or 10 for one of the two), histogram rising for
+    3+ bars (15), lower-timeframe MACD above its signal (10), the cross
+    happening below zero (10), and MACD/signal overlapping on the preceding
+    eight anchor bars (up to 15).
     """
     frame = load_frames(ticker).get(timeframe, pd.DataFrame())
-    if frame.empty or len(frame) < 36 or "Close" not in frame.columns:
+    required = {"High", "Low", "Close"}
+    if frame.empty or len(frame) < 36 or not required.issubset(frame.columns):
         return None
 
     close = frame["Close"].astype(float)
     macd_line, signal_line, histogram = ind.macd(close)
+    atr = ind.atr(frame["High"].astype(float), frame["Low"].astype(float), close)
     values = pd.DataFrame({
         "macd": macd_line, "signal": signal_line, "histogram": histogram,
+        "atr": atr,
     }).dropna()
-    if len(values) < 10:
+    if len(values) < 10 or (values["atr"].tail(9) <= 0).any():
         return None
+
+    base = values.iloc[-9:-1]
+    overlap_bars = int(
+        ((base["macd"] - base["signal"]).abs() / base["atr"] <= 0.12).sum())
+    overlap_score = round(15 * overlap_bars / 8)
 
     # Bars since MACD last crossed above its signal, while it is still above.
     above = values["macd"] > values["signal"]
@@ -657,18 +670,21 @@ def macd_reversal_cached(ticker: str, timeframe: str,
                 lower_above_signal = bool(lower_macd.iloc[-1] > lower_signal.iloc[-1])
 
     score = (
-        (35 if recent_cross_up and cross_age <= 2 else 25 if recent_cross_up else 0)
+        (30 if recent_cross_up and cross_age <= 2 else 20 if recent_cross_up else 0)
         + (20 if histogram_positive and histogram_rising else (
             10 if histogram_positive or histogram_rising else 0))
         + (15 if rising_bars >= 3 else 0)
-        + (15 if lower_above_signal else 0)
-        + (15 if cross_below_zero else 0)
+        + (10 if lower_above_signal else 0)
+        + (10 if cross_below_zero else 0)
+        + overlap_score
     )
 
-    if recent_cross_up and histogram_positive and histogram_rising:
+    if (recent_cross_up and cross_below_zero
+            and histogram_positive and histogram_rising):
         status = "Reversal up-cross confirmed"
     elif recent_cross_up:
-        status = "Up-cross - momentum fading"
+        status = ("Up-cross - momentum fading" if cross_below_zero
+                  else "Up-cross above zero")
     elif cross_age is not None:
         status = "Up-cross aged over 10 bars"
     elif not histogram_positive and rising_bars >= 2:
@@ -684,11 +700,12 @@ def macd_reversal_cached(ticker: str, timeframe: str,
                       f"{'above' if lower_above_signal else 'below'} signal")
     cross_text = (f"Crossed {cross_age} bars ago" if cross_age
                   else "Crossed this bar" if cross_age == 0 else "No up-cross")
-    detail = (f"{status} | {zero_side} | {cross_text} | Hist up {rising_bars} bars "
-              f"| {lower_text}")
+    detail = (f"{status} | {zero_side} | {cross_text} | Overlap {overlap_bars}/8 "
+              f"| Hist up {rising_bars} bars | {lower_text}")
     return {
         "score": score,
         "status": status,
+        "overlap_bars": overlap_bars,
         "detail": detail,
         "display": f"{score} | {detail}",
     }
@@ -2429,6 +2446,9 @@ with tab_swp:
 
             swp_bb_timeframe, swp_bb_label = bollinger_entry_timeframe_selector(
                 "swp_bollinger_entry_timeframe")
+            SWP_T1_PCT = 40
+            SWP_T2_PCT = 30
+            SWP_CORE_PCT = 30
             exit_col, t2_col = st.columns(2)
             with exit_col:
                 swp_use_ce = st.checkbox(
@@ -2438,9 +2458,10 @@ with tab_swp:
                     "position. After T1, CE protects the remaining shares.")
             with t2_col:
                 swp_use_t2 = st.checkbox(
-                    "Use T2 runner target", value=True,
+                    "Use T2 + core runner plan", value=True,
                     key="swp_use_t2",
-                    help="When enabled, sell 60% at T1 and the remaining 40% at T2.")
+                    help="When enabled, sell 40% at T1, 30% at T2, and protect the "
+                    "final 30% core/runner with the Chandelier Exit stop.")
             swp_rows = []
             ce_rows = []
             target_rows = []
@@ -2645,15 +2666,17 @@ with tab_swp:
                         "History note": ce_hist_note or None,
                     })
 
-                    # ---- T1 / T2 / CE staged exit plan ----
+                    # ---- T1 / T2 / core-runner CE staged exit plan ----
                     # T1 is the app's first resistance / partial scale-out target;
-                    # T2 is the shorter swing runner target; CE protects the final
-                    # tranche using the selected stack's Chandelier long stop.
+                    # T2 is the second scale-out target; CE protects the final
+                    # core/runner tranche using the selected stack's Chandelier
+                    # long stop.
                     t1 = sc.get("target1")
                     t2 = sc.get("target")
                     ce_target = sc.get("ce_stop")
-                    t1_pct = SCALE_OUT_T1_PCT if swp_use_t2 else 100
-                    t2_pct = 100 - SCALE_OUT_T1_PCT if swp_use_t2 else 0
+                    t1_pct = SWP_T1_PCT if swp_use_t2 else 100
+                    t2_pct = SWP_T2_PCT if swp_use_t2 else 0
+                    core_pct = SWP_CORE_PCT if swp_use_t2 else 0
                     avg_buy = ((hist or {}).get("avg_buy") or p.get("avg"))
                     # Partition whole shares once so rounding staged tranches can
                     # never recommend more shares than the uploaded position.
@@ -2661,7 +2684,7 @@ with tab_swp:
                     t2_shares = min(int(round(qty * t2_pct / 100)),
                                     max(0, int(qty) - t1_shares))
                     ce_breached = bool(ce_target and price and price <= ce_target)
-                    ce_pct = 100 if ce_breached else max(0, 100 - t1_pct - t2_pct)
+                    ce_pct = 100 if ce_breached else core_pct
                     ce_shares = (
                         int(qty) if ce_breached
                         else max(0, int(qty) - t1_shares - t2_shares))
@@ -2670,10 +2693,10 @@ with tab_swp:
                     ]
                     if swp_use_t2:
                         target_stages.append(
-                            ("T2 · runner", t2, t2_pct, t2_shares, False, target_tf))
+                            ("T2 · scale-out", t2, t2_pct, t2_shares, False, target_tf))
                     if swp_use_ce:
                         target_stages.append(
-                            ("CE · stop-loss exit", ce_target, ce_pct, ce_shares, True,
+                            ("CE · core/runner stop", ce_target, ce_pct, ce_shares, True,
                              sc.get("ce_anchor") or target_tf))
                     for (target_name, target_price, planned_pct, max_stage_shares,
                          is_stop, stage_tf) in target_stages:
@@ -2819,16 +2842,17 @@ with tab_swp:
 
                 # =============== T1 / T2 / CE staged-exit plan ================
                 st.divider()
-                st.markdown("#### 🎯 Profit targets — T1/T2 scale-out plan")
+                st.markdown("#### 🎯 Profit targets — T1/T2/core runner plan")
                 st.caption(
                     f"Targets use the sidebar-selected stack (**{' + '.join(selected_tf)}**) "
                     f"and its primary target timeframe (**{target_tf}**). **T1 sells 100%** "
-                    f"when T2 is disabled; when T2 is enabled, it sells **{SCALE_OUT_T1_PCT}%** "
-                    f"at first resistance and T2 sells the remaining **{100 - SCALE_OUT_T1_PCT}%** "
-                    "at the nearer upper-Bollinger or half-ATR runner "
-                    "target. When CE is enabled, a stop "
+                    f"when the core-runner plan is disabled; when enabled, it sells "
+                    f"**{SWP_T1_PCT}%** at first resistance, **{SWP_T2_PCT}%** at T2, "
+                    f"and keeps the final **{SWP_CORE_PCT}%** as a core/runner "
+                    "position. When CE is enabled, a stop "
                     "breach before T1 exits the full position; otherwise it protects "
-                    "only shares not sold at T1/T2. A red row means its sale condition is met."
+                    "only the remaining core/runner shares. A red row means its sale "
+                    "condition is met."
                 )
                 if not target_rows:
                     st.info("No profit-target data is available for the uploaded holdings.")
@@ -2847,7 +2871,7 @@ with tab_swp:
                     else:
                         st.success(
                             "✅ No staged-exit tranche is due now — use T1/T2 as limit-sale "
-                            "plans and monitor the CE stop for the final tranche.")
+                            "plans and monitor the CE stop for the core/runner tranche.")
 
                     def _target_row_color(row):
                         c = row["_color"]
@@ -2885,11 +2909,12 @@ with tab_swp:
                         file_name=f"profit_targets_{'-'.join(selected_tf)}.csv",
                         mime="text/csv", key="profit_targets_dl")
                     st.caption(
-                        "**T1** sells 100% when T2 is disabled. When T2 is enabled, "
-                        f"**T1** sells {SCALE_OUT_T1_PCT}% and **T2** sells the remaining "
-                        f"{100 - SCALE_OUT_T1_PCT}%; "
+                        "**T1** sells 100% when the core-runner plan is disabled. When "
+                        "enabled, "
+                        f"**T1** sells {SWP_T1_PCT}%, **T2** sells {SWP_T2_PCT}%, and "
+                        f"the remaining {SWP_CORE_PCT}% is the core/runner tranche; "
                         "when enabled, a **CE stop-loss** sells 100% if breached before "
-                        "T1, otherwise only the unsold balance. The uploaded transaction "
+                        "T1, otherwise only the core/runner balance. The uploaded transaction "
                         "history reduces "
                         "or suppresses a tranche already sold during the current target "
                         "bar. Confirm prices, share quantities, taxes, and order type "
@@ -4597,6 +4622,7 @@ with tab_st:
 
     st_colcfg = {
         "_score": None, "_macd_score": None, "_macd_status_rank": None,
+        "_macd_overlap": None,
         "_color": None, "_amt": None, "_score_fallback": None,
         "Ticker": st.column_config.LinkColumn(
             "Ticker", display_text=r"symbol=(.+)$"),
@@ -4624,6 +4650,12 @@ with tab_st:
             "both MACD and signal must stay within 0.35 ATR of zero and within "
             "0.12 ATR of each other. The setup is confirmed by an up-cross within "
             "the latest 3 bars plus a positive, rising histogram."),
+        "MACD overlap (8)": st.column_config.NumberColumn(
+            "MACD overlap (8)",
+            help="Number of the preceding eight anchor bars where MACD and signal "
+            "were within 0.12 ATR of each other. A higher count indicates a tighter "
+            "MACD base before the potential bullish continuation or reversal.",
+            min_value=0, max_value=8, format="%d/8"),
         "Preferred buy zone": st.column_config.TextColumn(
             "Preferred buy zone",
             help="Normal-pullback limit-buy band: the recent five-day daily support "
@@ -4685,11 +4717,12 @@ with tab_st:
         f"MACD score ({anchor_tf})": st.column_config.NumberColumn(
             f"MACD score ({anchor_tf})",
             help="0-100 MACD reversal-confirmation score for a bearish anchor: "
-            "MACD above signal after an up-cross within the latest 3 bars (35) or "
-            "11 bars (25), histogram positive and rising "
+            "MACD above signal after an up-cross within the latest 3 bars (30) or "
+            "11 bars (20), histogram positive and rising "
             "(20; 10 for one of the two), histogram rising 3+ bars (15), "
-            f"{lower_tf or 'lower-timeframe'} MACD above its signal (15), and the "
-            "cross happening below zero (15). Click to sort by the score.",
+            f"{lower_tf or 'lower-timeframe'} MACD above its signal (10), the "
+            "cross happening below zero (10), and up to 15 points for the "
+            "eight-bar MACD/signal overlap. Click to sort by the score.",
             min_value=0, max_value=100, format="%d"),
         f"MACD confirmation ({anchor_tf})": st.column_config.TextColumn(
             f"MACD confirmation ({anchor_tf})",
@@ -4698,6 +4731,12 @@ with tab_st:
             "Treat it as confirmation of the reversal score, not a trigger on its "
             "own: the anchor Supertrend has not flipped until a close crosses the "
             "Flip price."),
+        "MACD overlap (8)": st.column_config.NumberColumn(
+            "MACD overlap (8)",
+            help="Number of the preceding eight anchor bars where MACD and signal "
+            "were within 0.12 ATR of each other. A higher count indicates a tighter "
+            "base before the bearish-trend reversal attempt.",
+            min_value=0, max_value=8, format="%d/8"),
     }
 
     def _render_st_group(group_rows, title, caption, ascending, mkt, suffix,
@@ -4710,8 +4749,8 @@ with tab_st:
             st.caption(caption)
         gdf = (pd.DataFrame(group_rows)
                .sort_values(
-                   ["_macd_score", "_macd_status_rank", "_score"],
-                   ascending=[False, False, ascending],
+                   ["_macd_score", "_macd_status_rank", "_macd_overlap", "_score"],
+                   ascending=[False, False, False, ascending],
                    na_position="last")
                .reset_index(drop=True))
         styler = gdf.style.apply(_st_row_color, axis=1)
@@ -4720,7 +4759,8 @@ with tab_st:
         st.download_button(
             "⬇️ Download CSV",
             gdf.drop(columns=[
-                "_score", "_macd_score", "_macd_status_rank", "_color", "_amt",
+                "_score", "_macd_score", "_macd_status_rank", "_macd_overlap",
+                "_color", "_amt",
             ]).to_csv(index=False).encode(),
             file_name=f"supertrend_reversal_{mkt}_{suffix}_{st_combo.replace('+', '-')}.csv",
             mime="text/csv", key=f"st_dl_{mkt}_{suffix}",
@@ -4775,11 +4815,13 @@ with tab_st:
                     "Up-cross - weak base": 2,
                     "No confirmation": 1,
                 }.get(macd_coil.get("status") if macd_coil else None, 0)
+                macd_overlap = macd_coil.get("overlap_bars") if macd_coil else None
             else:
                 # Downtrend: an up-cross below zero confirms the reversal.
                 macd_coil = macd_reversal_cached(s.ticker, anchor_tf, lower_tf)
                 macd_status_rank = MACD_REVERSAL_STATUS_RANK.get(
                     macd_coil.get("status") if macd_coil else None, 0)
+                macd_overlap = macd_coil.get("overlap_bars") if macd_coil else None
             entry = _st_sip_entry(data.get("trend"), score)
             amt = round(cash * entry["pct"] / 100.0)
             performance = supertrend_performance_cached(s.ticker)
@@ -4801,6 +4843,7 @@ with tab_st:
                 "_score": score if score is not None else -1,
                 "_macd_score": macd_coil.get("score") if macd_coil else -1,
                 "_macd_status_rank": macd_status_rank,
+                "_macd_overlap": macd_overlap if macd_overlap is not None else -1,
                 "_amt": amt,
                 "_color": _st_color(score),
                 "_score_fallback": data.get("score_fallback", True),
@@ -4812,6 +4855,7 @@ with tab_st:
                     macd_coil.get("score") if macd_coil else None),
                 f"MACD confirmation ({anchor_tf})": (
                     macd_coil.get("detail") if macd_coil else "Unavailable"),
+                "MACD overlap (8)": macd_overlap,
                 "Reversal Score": score,
                 "1D change %": (
                     performance.get("daily_change") if performance else None),
