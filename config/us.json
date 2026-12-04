@@ -1,9 +1,11 @@
 {
   "benchmark": "SPY",
   "etfs": {
+    "SPY": "S&P 500",
     "XLK": "Technology",
     "XLF": "Financials",
     "XLE": "Energy",
+    "XOP": "Oil & Gas Exploration & Production",
     "XLV": "Health Care",
     "XLI": "Industrials",
     "XLY": "Consumer Discretionary",
@@ -13,10 +15,13 @@
     "XLRE": "Real Estate",
     "XLC": "Communication Services",
     "SMH": "Semiconductors",
+    "IGV": "Software",
     "XBI": "Biotech",
     "KRE": "Regional Banks",
+    "ITA": "Aerospace & Defense",
     "ITB": "Home Builders",
     "GDX": "Gold Miners",
+    "SLV": "Silver",
     "QQQ": "Nasdaq 100",
     "QQQM": "Nasdaq 100 (Mini)",
     "VGT": "Vanguard Info Tech",
@@ -32,6 +37,9 @@
     "INTC": "INtel",
     "NVDA": "NVDIA",
     "AMZN": "Amazon",
-    "META": "Meta"
+    "META": "Meta",
+    "AVUV": "AVUV",
+    "SPMO": "SPMO",
+    "SCHD": "SCHD"	
   }
 }

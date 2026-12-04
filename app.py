@@ -15,6 +15,7 @@ from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 import pandas as pd
+import requests
 import streamlit as st
 
 from core.data import fetch_30m_ohlcv, fetch_all_time_highs, fetch_daily_ohlcv, fetch_latest_quote, fetch_ohlcv, truncate_frames, get_fund_info
@@ -27,6 +28,8 @@ from core.patterns import detect_breakout_retest
 import core.ipos as ipos
 import core.alerts as alertmod
 import core.flows as flows
+import core.rotation as rotation
+import core.trend_entry as trend_entry
 
 st.set_page_config(page_title="Sector Breakout Scanner", layout="wide", page_icon="📈")
 
@@ -90,6 +93,27 @@ def cached_ohlcv(ticker: str) -> dict:
 
 def load_frames(ticker: str) -> dict:
     return cached_ohlcv(ticker)
+
+
+@st.cache_data(ttl=900, show_spinner=False)
+def cached_rotation_nse_snapshot() -> dict:
+    return rotation.fetch_india_etf_snapshot()
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def cached_rotation_amfi_aum() -> dict:
+    return rotation.fetch_amfi_scheme_aum()
+
+
+@st.cache_data(ttl=21600, show_spinner=False)
+def cached_rotation_us_funds(tickers: tuple[str, ...]) -> dict:
+    return rotation.fetch_yahoo_fund_snapshots(list(tickers))
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def cached_rotation_histories(tickers: tuple[str, ...]) -> dict:
+    """Fetch price history even when an ETF has no volume data."""
+    return rotation.fetch_rotation_histories(list(tickers))
 
 
 def parse_tradingview_stock_csv(csv_text: str) -> tuple[dict[str, dict[str, str]], list[str]]:
@@ -2285,8 +2309,8 @@ def _days_held(hist) -> int:
 
 
 SHOW_SIP_TAB = False  # SIP & Exit Plan tab hidden; flip to True to restore it
-tab_swp, tab_st, tab_etf_trade, tab_dump, tab_watch, tab_ipo_ath, tab_exit, tab_trigger, tab1, tab2, tab3, tab_rate, tab_life, tab_flows, tab4, tab5, tab6, tab7, tab_alerts = st.tabs(
-    ["🏧 SWP Exit — Supertrend", "🔀 Supertrend Reversal",
+tab_st, tab_swp, tab_trend_entry, tab_rotation, tab_etf_trade, tab_dump, tab_watch, tab_ipo_ath, tab_exit, tab_trigger, tab1, tab2, tab3, tab_rate, tab_life, tab_flows, tab4, tab5, tab6, tab7, tab_alerts = st.tabs(
+    ["🔀 Supertrend Reversal", "🏧 SWP Exit — Supertrend", "🛡️ Trend Entry (safer)", "🧭 Sector Rotation",
      "🛒 ETF Buying & Selling Instructions",
      "📥 Dump Screen — Supertrend", "⭐ Watchlist — Supertrend",
      "🏆 IPO near ATH — Supertrend",
@@ -2295,6 +2319,824 @@ tab_swp, tab_st, tab_etf_trade, tab_dump, tab_watch, tab_ipo_ath, tab_exit, tab_
      "🔄 Sector Lifecycle", "🏦 Institutional Flows", "🔎 Details", "🔁 52W-High Retest",
      "🆕 NSE IPOs near launch", "🎯 Near-Zero MACD Coil", "🔔 Alerts"]
 )
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def cached_us_quote_type(ticker: str) -> str | None:
+    try:
+        import yfinance as yf
+        return (yf.Ticker(ticker).info or {}).get("quoteType")
+    except Exception:
+        return None
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def cached_us_top_holdings(ticker: str) -> tuple[str, ...]:
+    try:
+        import yfinance as yf
+        holdings = yf.Ticker(ticker).funds_data.top_holdings
+        return tuple(str(s) for s in list(holdings.index)[:5])
+    except Exception:
+        return ()
+
+
+@st.cache_data(ttl=21600, show_spinner=False)
+def cached_holding_earnings(symbols: tuple[str, ...], days: int, suffix: str = "") -> list[str]:
+    """Holdings (Yahoo symbols = base + ``suffix``) reporting within ``days``."""
+    import yfinance as yf
+    today = _dt.date.today()
+    hits = []
+    for sym in symbols:
+        try:
+            dates = (yf.Ticker(sym + suffix).calendar or {}).get("Earnings Date") or []
+        except Exception:
+            continue
+        for d in dates:
+            d = pd.Timestamp(d).date()
+            if today <= d <= today + _dt.timedelta(days=days):
+                hits.append(f"{sym} {d:%b %d}")
+                break
+    return hits
+
+
+def _trend_entry_universe(market: str) -> tuple[list[str], str | None]:
+    """Config ETFs for ``market`` minus single stocks and case-duplicates."""
+    seen, tickers = set(), []
+    for t in MARKETS[market]["etfs"]:
+        key = t.upper()
+        if key not in seen:
+            seen.add(key)
+            tickers.append(t)
+    note = None
+    if market == "India":
+        try:
+            listed = set(cached_rotation_nse_snapshot()["frame"]["symbol"])
+            tickers = [t for t in tickers if trend_entry.base_symbol(t) in listed]
+        except Exception as exc:
+            note = f"NSE ETF list unavailable ({exc}); stocks could not be excluded."
+    else:
+        with ThreadPoolExecutor(max_workers=SCAN_MAX_WORKERS) as pool:
+            kinds = dict(zip(tickers, pool.map(cached_us_quote_type, tickers)))
+        if all(v is None for v in kinds.values()):
+            note = "Yahoo fund type unavailable; stocks could not be excluded."
+        else:
+            tickers = [t for t in tickers if kinds[t] in ("ETF", None)]
+    return tickers, note
+
+
+with tab_trend_entry:
+    st.subheader("🛡️ Trend Entry — weighted multi-timeframe, with exits & sizing")
+    st.caption(
+        "Weekly = direction (must: Supertrend bull + a fresh bullish MACD crossover + above "
+        "the 30/40-week MA). Daily = setup (must: Supertrend bull + above 50-DMA). 4h = entry "
+        "timing (Supertrend + MACD). 2h = fine timing. Weights W 40 · D 30 · 4h 20 · 2h 10; "
+        "BUY needs score ≥ 70 plus every filter below. Scans every ETF in your config "
+        "files (single stocks excluded)."
+    )
+    te_c = st.columns(4)
+    te_markets = te_c[0].multiselect("Markets", ["India", "US"], default=["India", "US"],
+                                     key="te_markets")
+    te_wsma = te_c[1].radio("Weekly trend filter", [30, 40], horizontal=True,
+                            format_func=lambda n: f"{n}-week MA", key="te_wsma")
+    te_max = te_c[2].radio("Max positions per market", [2, 3], index=1, horizontal=True,
+                           key="te_max")
+    te_use_rs = te_c[3].toggle("Require weekly RS vs Nifty / S&P 500", value=True,
+                               key="te_use_rs")
+    te_c2 = st.columns(4)
+    te_acct = {
+        "India": te_c2[0].number_input("India account (₹)", min_value=0.0,
+                                       value=1_000_000.0, step=50_000.0, key="te_acct_in"),
+        "US": te_c2[1].number_input("US account ($)", min_value=0.0, value=50_000.0,
+                                    step=5_000.0, key="te_acct_us"),
+    }
+    te_risk = te_c2[2].slider("Risk per trade (% of account)", 1.0, 2.0, 1.0, 0.25,
+                              key="te_risk")
+    te_blackout = te_c2[3].number_input("Event blackout (days ahead)", 0, 10, 2,
+                                        key="te_blackout")
+    te_cross_weeks = st.slider(
+        "Weekly MACD crossover must be within the last N weeks", 1, 26,
+        trend_entry.MACD_CROSS_WEEKS, key="te_cross_weeks",
+        help="Older crossovers are treated as an established trend, not a fresh entry "
+             "signal (WATCH).",
+    )
+    with st.expander("Event calendar (Fed / CPI / PCE) and extra dates"):
+        te_extra_text = st.text_area(
+            "Extra blackout dates, one per line as YYYY-MM-DD label "
+            "(e.g. RBI policy, Union Budget, big Indian earnings)",
+            key="te_extra_events", height=90,
+        )
+        te_check_earnings = st.toggle("Check earnings of top-5 holdings (India & US BUYs)",
+                                      value=True, key="te_check_earnings")
+        te_holdings_text = st.text_area(
+            "India top-holdings (edit to match the latest factsheet; one ETF per line as "
+            "ETF = SYM1, SYM2, …). US holdings come from Yahoo; add a US line to override.",
+            value="\n".join(f"{etf} = {', '.join(syms)}"
+                            for etf, syms in trend_entry.TOP_HOLDINGS["India"].items()),
+            key="te_holdings", height=160,
+        )
+        st.caption("Gold/silver ETFs are skipped (no earnings). Broad index ETFs "
+                   "(Next 50, Midcap 150, Smallcap 250, Momentum 100) are skipped unless "
+                   "listed above.")
+        st.caption(
+            "Built-in dates: [FOMC](https://www.federalreserve.gov/monetarypolicy/"
+            "fomccalendars.htm) · [CPI](https://www.bls.gov/schedule/news_release/cpi.htm) · "
+            "[PCE](https://www.bea.gov/news/schedule). Verify near each release — "
+            "agencies occasionally reschedule."
+        )
+    te_extra = []
+    for line in (te_extra_text or "").splitlines():
+        parts = line.strip().split(maxsplit=1)
+        if parts:
+            te_extra.append((parts[0], parts[1] if len(parts) > 1 else "Custom event"))
+    today = _dt.date.today()
+    te_events = trend_entry.upcoming_events(today, int(te_blackout), te_extra)
+    if te_events:
+        st.warning("⏸️ Entry blackout — " + "; ".join(
+            f"{label} on {d:%a %b %d}" for d, label in te_events)
+            + ". New entries are held until after the release.")
+    nxt = trend_entry.upcoming_events(today, 45, te_extra)[:4]
+    if nxt:
+        st.caption("Next events: " + " · ".join(f"{label} {d:%b %d}" for d, label in nxt))
+
+    if st.button("🔍 Scan all config ETFs", type="primary", key="te_scan"):
+        results, notes = [], []
+        with st.spinner("Downloading weekly / daily / 4h / 2h data…"):
+            for m in te_markets:
+                tickers, note = _trend_entry_universe(m)
+                if note:
+                    notes.append(f"{m}: {note}")
+                bench = load_frames(MARKETS[m]["benchmark"]).get("1wk")
+
+                def _one(t, m=m, bench=bench):
+                    try:
+                        return trend_entry.evaluate(t, m, load_frames(t), bench, int(te_wsma))
+                    except Exception as exc:
+                        return {"ticker": t, "market": m, "error": str(exc)[:80]}
+
+                with ThreadPoolExecutor(max_workers=SCAN_MAX_WORKERS) as pool:
+                    for row in pool.map(_one, tickers):
+                        if not row.get("error"):
+                            try:
+                                row["levels"] = rotation._levels(
+                                    load_frames(row["ticker"])["1d"], row["price"],
+                                    "INR" if m == "India" else "USD")
+                            except Exception:
+                                row["levels"] = None
+                        results.append(row)
+        st.session_state["te_results"] = {"rows": results, "notes": notes,
+                                          "wsma": int(te_wsma)}
+
+    te_state = st.session_state.get("te_results")
+    if not te_state:
+        st.info("Click **Scan all config ETFs** to run the screen.")
+    else:
+        if te_state["wsma"] != int(te_wsma):
+            st.caption("Weekly MA setting changed — rescan to apply it.")
+        for note in te_state["notes"]:
+            st.warning(note)
+        rows = [dict(r) for r in te_state["rows"] if r["market"] in te_markets]
+        for r in rows:
+            r["gate"], r["reasons"] = trend_entry.entry_gate(r, te_use_rs, int(te_cross_weeks))
+            r["reasons"] = list(r["reasons"])
+            if r["gate"] == "BUY" and te_events:
+                r["gate"] = "WAIT"
+                r["reasons"].append("event blackout: " + ", ".join(l for _, l in te_events))
+        te_overrides = trend_entry.parse_holdings_overrides(te_holdings_text)
+        for m in te_markets:
+            m_rows = [r for r in rows if r["market"] == m]
+            for r in m_rows:
+                if r["gate"] != "BUY" or not te_check_earnings:
+                    continue
+                holdings = trend_entry.holdings_for(r["ticker"], m, te_overrides)
+                if holdings is None and m == "US":
+                    holdings = list(cached_us_top_holdings(r["ticker"])) or None
+                if holdings is None:
+                    r["earnings"] = "⚠️ holdings unknown"
+                    r["reasons"].append("top-holding earnings not checked (add holdings)")
+                    continue
+                if not holdings:
+                    r["earnings"] = "n/a"
+                    continue
+                hits = cached_holding_earnings(tuple(holdings), int(te_blackout) + 3,
+                                               ".NS" if m == "India" else "")
+                r["earnings"] = "⏸️ " + ", ".join(hits) if hits else "✅ clear"
+                if hits:
+                    r["gate"] = "WAIT"
+                    r["reasons"].append("top-holding earnings: " + ", ".join(hits))
+            trend_entry.select_positions(m_rows, int(te_max))
+
+        icon = {"BUY": "🟢 BUY", "WAIT": "🟡 WAIT", "WATCH": "👀 WATCH", "SKIP": "⚪ SKIP",
+                "AVOID": "🔴 AVOID", "N/A": "— N/A"}
+        order = {"BUY": 0, "WAIT": 1, "SKIP": 2, "WATCH": 3, "AVOID": 4, "N/A": 5}
+        tf_icon = {1: "🟢", -1: "🔴", None: "—"}
+        for m in te_markets:
+            m_rows = sorted((r for r in rows if r["market"] == m),
+                            key=lambda r: (order[r["final"]], -(r.get("score") or 0)))
+            if not m_rows:
+                continue
+            sym = CCY_SYM[m]
+            st.markdown(f"### {'🇮🇳 India' if m == 'India' else '🇺🇸 US'} "
+                        f"(benchmark {MARKETS[m]['benchmark']})")
+            picks = [r for r in m_rows if r["final"] == "BUY"]
+            if picks:
+                lines = []
+                for r in picks:
+                    plan = trend_entry.position_plan(r, te_acct[m], te_risk, int(te_max),
+                                                     r.get("levels"))
+                    r["plan"] = plan
+                    if plan["units"]:
+                        lines.append(
+                            f"**{trend_entry.base_symbol(r['ticker'])}** — buy {plan['units']:,} "
+                            f"@ ~{sym}{plan['entry']:,.2f} ({sym}{plan['value']:,.0f}), stop "
+                            f"{sym}{plan['stop']:,.2f} (daily close), risk {sym}"
+                            f"{plan['risk_amt']:,.0f}; "
+                            + (f"sell ⅓ at {sym}{plan['t1']:,.2f}" if plan["t1"]
+                               else "no resistance overhead")
+                            + (f", ⅓ at {sym}{plan['t2']:,.2f}" if plan["t2"] else "")
+                            + ", trail the rest on the daily Supertrend.")
+                st.success("**Position plan**\n\n" + "\n\n".join(f"- {l}" for l in lines)
+                           if lines else "BUY signals found, but sizing needs a valid stop.")
+            else:
+                st.info("No BUY today — all ETFs fail at least one filter. Cash is a position.")
+
+            table = []
+            for r in m_rows:
+                lv = r.get("levels") or {}
+                plan = r.get("plan") or trend_entry.position_plan(
+                    r, te_acct[m], te_risk, int(te_max), lv) if not r.get("error") else {}
+                table.append({
+                    "Signal": icon[r["final"]],
+                    "ETF": tradingview_url(r["ticker"]),
+                    "Sector": MARKETS[m]["etfs"].get(r["ticker"], ""),
+                    "Score": r.get("score"),
+                    "W": tf_icon[r.get("weekly_st")] + (
+                        (f" MACD↑ {r['weekly_macd_bars_since_cross']}w ago"
+                         if r.get("weekly_macd_bars_since_cross") is not None else " MACD↑")
+                        if r.get("weekly_macd_bull")
+                        else " MACD↓" if r.get("weekly_macd_bull") is False else ""),
+                    f"> {te_state['wsma']}W MA": "✅" if r.get("above_weekly_sma") else "❌" if r.get("above_weekly_sma") is False else "—",
+                    "D": tf_icon[r.get("daily_st")] + (" >50DMA" if r.get("above_daily_sma50") else " <50DMA" if r.get("above_daily_sma50") is False else "")
+                         + (" ✅" if r.get("daily_st") == 1 and r.get("above_daily_sma50") else ""),
+                    "4h": tf_icon[r.get("h4_st")] + (" MACD↑" if r.get("h4_macd_bull") else " MACD↓" if r.get("h4_macd_bull") is False else ""),
+                    "2h": tf_icon[r.get("h2_st")],
+                    "RS vs mkt": ("= mkt" if r.get("is_benchmark") else
+                                  f"{(r['rs_ratio'] - 1) * 100:+.1f}%" if r.get("rs_ratio") else "—"),
+                    "ATR above 20DMA": round(r["ext_atr"], 1) if r.get("ext_atr") is not None else None,
+                    "Weekly MACD cross": r.get("weekly_macd_zone") or "—",
+                    "Price": r.get("price"),
+                    "Entry": plan.get("entry") if plan else None,
+                    "Stop (daily ST)": plan.get("stop") if plan else None,
+                    "T1 (⅓)": plan.get("t1") if plan else None,
+                    "T2 (⅓)": plan.get("t2") if plan else None,
+                    "Earnings check": r.get("earnings", "—"),
+                    "If held": trend_entry.exit_signal(r) or ("HOLD" if not r.get("error") else "—"),
+                    "Why / notes": "; ".join(r.get("reasons") or []),
+                })
+            st.dataframe(
+                pd.DataFrame(table), hide_index=True, use_container_width=True,
+                column_config={
+                    "ETF": st.column_config.LinkColumn("ETF", display_text=r"symbol=(?:NSE:)?(.+)$",
+                                                       help="Open on TradingView"),
+                    "Score": st.column_config.ProgressColumn("Score", min_value=0, max_value=100,
+                                                             format="%.0f"),
+                    "Price": st.column_config.NumberColumn(format=f"{sym}%.2f"),
+                    "Entry": st.column_config.NumberColumn(format=f"{sym}%.2f"),
+                    "Stop (daily ST)": st.column_config.NumberColumn(format=f"{sym}%.2f"),
+                    "T1 (⅓)": st.column_config.NumberColumn(format=f"{sym}%.2f"),
+                    "T2 (⅓)": st.column_config.NumberColumn(format=f"{sym}%.2f"),
+                },
+            )
+        st.caption(
+            "**Exits:** stop = daily close below the daily Supertrend · trend exit = weekly "
+            "Supertrend turns bearish or weekly MACD crosses down · sell ⅓ ~1% below each "
+            "resistance. **Sizing:** units = account × risk% ÷ (entry − stop), capped at "
+            "account ÷ max positions; one ETF per correlated group (e.g. QQQ/XLK/SMH = one "
+            "bet). WATCH = weekly trend intact but the MACD crossover is stale, the daily "
+            "setup isn't ready, score < 70 or RS weak. WAIT = setup valid but chasing (>3 ATR "
+            "above 20-DMA → entry shown is the 4h/daily Supertrend pullback level) or an "
+            "event/earnings blackout. Trend "
+            "following typically wins only 35–45% of trades; profits come from a few big "
+            "winners. Data from Yahoo Finance; latest bars may still be forming. "
+            "Not investment advice."
+        )
+
+with tab_rotation:
+    st.subheader("🧭 Sector rotation — India & U.S.")
+    st.caption(
+        "A live, source-linked ETF rotation screen. The largest qualifying ETF in each "
+        "bucket is the signal ETF; alternatives are ordered by reported AUM, then "
+        "three-month average daily traded value. The Y/M/W/D scores follow the "
+        "specified 2-of-3 rules and are not forecasts."
+    )
+    filter_cols = st.columns(2)
+    use_inav_check = filter_cols[0].toggle(
+        "Require India iNAV within 0.5%", value=True, key="rotation_use_inav_check",
+    )
+    use_turnover_filter = filter_cols[1].toggle(
+        "Filter by 3-month traded value", value=True, key="rotation_use_turnover_filter",
+    )
+    if use_inav_check:
+        st.info(
+            "NSE's ETF feed does not provide live iNAV. Indian entry actions stay "
+            "blocked until you enter iNAV from your ETF issuer/broker and the price "
+            "is within 0.5%. Published NAV is not a substitute for live iNAV."
+        )
+    else:
+        st.caption(
+            "India iNAV check is off; entry actions are not checked against iNAV. "
+            "Published NAV is not a substitute for live iNAV."
+        )
+    if not use_turnover_filter:
+        st.warning("Traded-value filtering is off; thinly traded ETFs may have wider spreads.")
+    setting_cols = st.columns(2)
+    us_min_turnover = setting_cols[0].number_input(
+        "U.S. minimum 3-month average traded value (USD/day)",
+        min_value=0.0, value=1_000_000.0, step=250_000.0,
+        key="rotation_us_min_turnover", disabled=not use_turnover_filter,
+    )
+    india_min_turnover_cr = setting_cols[1].number_input(
+        "India minimum 3-month average traded value (₹ crore/day)",
+        min_value=0.0, value=1.0, step=0.25,
+        key="rotation_india_min_turnover_cr", disabled=not use_turnover_filter,
+    )
+    st.caption(
+        "Minimum AUM is fixed to your rule: US ≥ $250M; India ≥ ₹100 crore. "
+        "When enabled, default traded-value cutoffs are $1M/day and ₹1 crore/day. "
+        "Filter changes update the results using cached data; refresh fetches new data. "
+        "The sector buckets and candidate ETF symbols follow your supplied India/U.S. "
+        "mapping. India candidates must also appear in NSE's live ETF market feed."
+    )
+
+    def _rotation_value(value, currency):
+        if value is None or pd.isna(value):
+            return "—"
+        symbol = "₹" if str(currency).startswith("INR") else "$"
+        if str(currency).startswith("INR"):
+            if value < 0.1:
+                return f"{symbol}{value * 10_000_000:,.0f}"
+            if value < 1:
+                return f"{symbol}{value:,.2f} cr"
+            return f"{symbol}{value:,.1f} cr"
+        if value >= 1e9:
+            return f"{symbol}{value / 1e9:.2f}B"
+        if value >= 1e6:
+            return f"{symbol}{value / 1e6:.0f}M"
+        if value >= 1e3:
+            return f"{symbol}{value / 1e3:,.1f}K"
+        return f"{symbol}{value:,.2f}"
+
+    def _rotation_chart_url(ticker, market):
+        return tradingview_url(rotation.history_symbol(ticker, market))
+
+    def _rotation_chart_column(label):
+        return st.column_config.LinkColumn(
+            label, help="Open the ETF chart on TradingView",
+            display_text=r"symbol=(?:NSE:)?(.+)$",
+        )
+
+    def _rotation_buy_gate(row, inav):
+        action = row["Model action"]
+        needs_buy = action.startswith(("OVERWEIGHT", "ACCUMULATE", "WATCHLIST"))
+        if row["Market"] != "India" or not needs_buy:
+            return action, None
+        if inav is None or pd.isna(inav) or float(inav) <= 0:
+            return "BLOCKED — enter live iNAV (≤0.5% rule)", None
+        deviation = (row["Price"] / float(inav) - 1) * 100
+        if abs(deviation) > 0.5:
+            return f"WAIT — {deviation:+.2f}% from iNAV (>0.5%)", deviation
+        return f"{action} · iNAV ✓ ({deviation:+.2f}%)", deviation
+
+    minimum_turnover = {
+        "US": float(us_min_turnover),
+        "India": float(india_min_turnover_cr) * 10_000_000.0,
+    }
+    previous_report = st.session_state.get("sector_rotation_results")
+    turnover_changed = bool(previous_report) and (
+        "scan_id" not in previous_report
+        or previous_report.get("traded_value_filter") != use_turnover_filter
+        or (use_turnover_filter and previous_report.get("min_turnover") != minimum_turnover)
+    )
+    rotation_clicked = st.button(
+        "🔄 Refresh live sector rotation", type="primary", key="rotation_refresh")
+    if rotation_clicked or turnover_changed:
+        st.session_state.pop("sector_rotation_results", None)
+        if rotation_clicked:
+            cached_rotation_nse_snapshot.clear()
+            cached_rotation_amfi_aum.clear()
+            cached_rotation_us_funds.clear()
+            cached_rotation_histories.clear()
+        try:
+            rotation_rows_by_market = {}
+            rotation_missing_by_market = {}
+            source_meta = {}
+            india_quotes = pd.DataFrame()
+            india_aum = {}
+            amfi_report = None
+            if "India" in selected_markets:
+                with st.spinner("Loading NSE ETF quotes and AMFI quarterly AUM…"):
+                    nse_snapshot = cached_rotation_nse_snapshot()
+                    india_quotes = nse_snapshot["frame"].set_index("symbol", drop=False)
+                    amfi_report = cached_rotation_amfi_aum()
+                    india_aum = amfi_report["aum_crore"]
+                source_meta["India"] = {
+                    "quote_time": nse_snapshot.get("timestamp"),
+                    "nav_date": nse_snapshot.get("nav_date"),
+                    "aum_quarter": amfi_report.get("quarter"),
+                    "aum_url": amfi_report.get("url"),
+                }
+
+            specs_by_market = {}
+            us_fund_snapshots = {}
+            for market in selected_markets:
+                if market == "US":
+                    specs = rotation.us_universe(etfs.MARKETS["US"]["etfs"])
+                    us_fund_snapshots = cached_rotation_us_funds(
+                        tuple(sorted({spec.symbol for spec in specs})))
+                    source_meta["US"] = {"aum_quarter": None}
+                else:
+                    specs = rotation.india_universe(india_quotes.reset_index(drop=True))
+                specs_by_market[market] = specs
+
+            minimum_aum = {"US": 250_000_000.0, "India": 100.0}
+            candidate_data = {"US": {}, "India": {}}
+            eligible_tickers = set()
+            benchmark_by_market = {"US": "SPY", "India": "NIFTYBEES"}
+            missing_by_market = {market: [] for market in selected_markets}
+            if "India" in selected_markets:
+                missing_by_market["India"].extend(
+                    f"{symbol} ({bucket}): not present in the NSE ETF quote feed"
+                    for bucket, symbol in rotation.missing_india_symbols(
+                        india_quotes.reset_index(drop=True))
+                )
+
+            for market, specs in specs_by_market.items():
+                for spec in specs:
+                    if market == "US":
+                        fund = us_fund_snapshots.get(spec.symbol, {})
+                        aum_value = fund.get("aum")
+                        aum_name = "Yahoo Finance"
+                    else:
+                        aum_value, aum_name = rotation.india_aum_for(spec, india_aum)
+                        fund = {}
+                    if aum_value is None or not math.isfinite(float(aum_value)):
+                        missing_by_market[market].append(
+                            f"{spec.symbol}: AUM not matched in latest source report")
+                        continue
+                    if float(aum_value) < minimum_aum[market]:
+                        continue
+                    candidate_data[market][(spec.bucket, spec.symbol)] = {
+                        "spec": spec, "aum": float(aum_value),
+                        "aum_name": aum_name, "fund": fund,
+                    }
+                    eligible_tickers.add(rotation.history_symbol(spec.symbol, market))
+                eligible_tickers.add(rotation.history_symbol(benchmark_by_market[market], market))
+
+            with st.spinner(
+                f"Downloading five years of daily history for {len(eligible_tickers)} ETFs…"):
+                histories = cached_rotation_histories(tuple(sorted(eligible_tickers)))
+
+            for market, candidates in candidate_data.items():
+                if market not in selected_markets:
+                    continue
+                benchmark = benchmark_by_market[market]
+                benchmark_history = histories.get(rotation.history_symbol(benchmark, market))
+                quote_records = (india_quotes.to_dict("index") if market == "India" else {})
+                eligible_by_bucket = {}
+                for candidate in candidates.values():
+                    ticker = candidate["spec"].symbol
+                    frame = histories.get(rotation.history_symbol(ticker, market))
+                    if frame is None or frame.empty:
+                        missing_by_market[market].append(
+                            f"{ticker}: Yahoo history unavailable for "
+                            f"{rotation.history_symbol(ticker, market)}; skipped")
+                        continue
+                    if len(frame) < 260:
+                        missing_by_market[market].append(
+                            f"{ticker}: less than one year of daily price history")
+                        continue
+                    recent = frame.tail(63)
+                    traded_value = (
+                        (recent["Close"].astype(float) * recent["Volume"].astype(float))
+                        .replace([math.inf, -math.inf], float("nan")).dropna()
+                        if "Volume" in recent else pd.Series(dtype=float)
+                    )
+                    average_traded_value = (
+                        float(traded_value.mean()) if len(traded_value) >= 40 else None)
+                    if average_traded_value is None:
+                        missing_by_market[market].append(
+                            f"{ticker}: insufficient 3-month volume history"
+                            + ("; skipped" if use_turnover_filter else "; traded value unavailable"))
+                    if use_turnover_filter and (
+                        average_traded_value is None
+                        or average_traded_value < minimum_turnover[market]
+                    ):
+                        continue
+                    quote = quote_records.get(ticker, {})
+                    current_price = (quote.get("ltP") if market == "India"
+                                     else candidate["fund"].get("price"))
+                    if current_price is None or pd.isna(current_price) or float(current_price) <= 0:
+                        current_price = float(frame["Close"].iloc[-1])
+                    candidate["price"] = float(current_price)
+                    candidate["published_nav"] = (
+                        quote.get("nav") if market == "India" else None)
+                    candidate["average_traded_value"] = average_traded_value
+                    candidate["history"] = frame
+                    eligible_by_bucket.setdefault(candidate["spec"].bucket, []).append(candidate)
+
+                output_rows = []
+                for bucket, group in eligible_by_bucket.items():
+                    group.sort(key=lambda item: (
+                        item["aum"], item["average_traded_value"]
+                        if item["average_traded_value"] is not None else -1), reverse=True)
+                    leader, alternatives = group[0], group[1:4]
+                    spec = leader["spec"]
+                    broad_kind = "broad" if bucket == "Large cap" else spec.kind
+                    current = rotation.analyze_etf(
+                        leader["history"], benchmark_history, leader["price"],
+                        kind=broad_kind, market=market)
+                    if not current:
+                        missing_by_market[market].append(
+                            f"{spec.symbol}: technical score unavailable")
+                        continue
+                    last_price = float(leader["history"]["Close"].iloc[-6])
+                    previous = rotation.analyze_etf(
+                        leader["history"], benchmark_history, last_price,
+                        kind=broad_kind, market=market, end_offset=5)
+                    latest_close = float(leader["history"]["Close"].iloc[-1])
+                    sma20 = float(leader["history"]["Close"].astype(float).tail(20).mean())
+                    on_dip = current["stretch"] == "DEEP DIP" or latest_close < sma20
+                    holdings_delivery = (
+                        "Unavailable — current top-5 holdings not in NSE ETF feed"
+                        if market == "India" and on_dip else
+                        "No dip detected" if market == "India" else "—")
+                    if market == "India" and on_dip:
+                        missing_by_market[market].append(
+                            f"{spec.symbol}: top-5 holdings delivery confirmation unavailable; "
+                            "the NSE ETF feed does not include ETF constituents")
+                    currency = "INR" if market == "India" else "USD"
+                    source_url = (rotation.NSE_ETF_PAGE if market == "India" else
+                                  rotation.YAHOO_QUOTE.format(spec.symbol))
+                    alternate_text = " · ".join(
+                        f"{alt['spec'].symbol} ({_rotation_value(alt['aum'], currency)})"
+                        for alt in alternatives) or "—"
+                    action_data = {**current, "Market": market}
+                    row = {
+                        "Market": market, "Bucket": bucket,
+                        "Signal ETF": spec.symbol, "ETF name": spec.description,
+                        "Alternatives (AUM order)": alternate_text,
+                        "AUM": _rotation_value(leader["aum"], currency),
+                        "3M avg traded value": _rotation_value(
+                            leader["average_traded_value"] / (10_000_000 if market == "India" else 1)
+                            if leader["average_traded_value"] is not None else None,
+                            "INR crore" if market == "India" else "USD"),
+                        "Price": leader["price"],
+                        "NSE NAV (not iNAV)": leader["published_nav"],
+                        "India top-5 delivery": holdings_delivery,
+                        "Y": current["yearly"], "M": current["monthly"],
+                        "W": current["weekly"], "D": current["daily"],
+                        "Composite": current["composite"],
+                        "Trend label": current["label"],
+                        "Quadrant": current["quadrant"],
+                        "RS-Ratio": current["rs_ratio"],
+                        "RS-Momentum 4W %": (
+                            current["rs_momentum"] * 100
+                            if current["rs_momentum"] is not None else None),
+                        "Stretch": current["stretch"], "Gap Z": current["z"],
+                        "% from 52W high": current["from_high_pct"],
+                        "Weekly RSI": current["weekly_rsi"],
+                        "Support 1": current["support1"],
+                        "Support 2": current["support2"],
+                        "Resistance 1": current["resistance1"],
+                        "Resistance 2": current["resistance2"],
+                        "Buy (~1% above S1)": current["buy"],
+                        "Target (~1% below R1)": current["target"],
+                        "Stop (daily close < S2)": current["stop"],
+                        "Model action": rotation.rotation_action(action_data),
+                        "Action": rotation.rotation_action(action_data),
+                        "Data as of": current["as_of"],
+                        "Quote source": source_url,
+                        "_kind": spec.kind,
+                        "_alternative_symbols": [alt["spec"].symbol for alt in alternatives],
+                        "_quadrant_last_week": previous.get("quadrant", "Unavailable"),
+                        "_stretch_last_week": previous.get("stretch", "Unavailable"),
+                        "_signal_rank": leader["aum"],
+                    }
+                    output_rows.append(row)
+                rotation_rows_by_market[market] = sorted(
+                    output_rows, key=lambda row: row["Composite"], reverse=True)
+                rotation_missing_by_market[market] = missing_by_market[market]
+
+            st.session_state["sector_rotation_results"] = {
+                "rows": rotation_rows_by_market,
+                "missing": rotation_missing_by_market,
+                "sources": source_meta,
+                "timestamp": pd.Timestamp.now().strftime("%Y-%m-%d %H:%M"),
+                "scan_id": pd.Timestamp.now().value,
+                "min_turnover": minimum_turnover,
+                "traded_value_filter": use_turnover_filter,
+            }
+        except rotation.RotationDataError as exc:
+            st.error(str(exc))
+        except (KeyError, ValueError, TypeError, requests.RequestException) as exc:
+            st.error(f"Rotation scan failed: {exc}")
+
+    rotation_report = st.session_state.get("sector_rotation_results")
+    if rotation_report:
+        source_links = (
+            '[NSE live ETF quotes/volume/NAV](https://www.nseindia.com/market-data/exchange-traded-funds-etf) '
+            '· [AMFI AUM overview](https://www.amfiindia.com/research-information) '
+            '· Yahoo Finance daily history'
+        )
+        india_source = rotation_report["sources"].get("India", {})
+        if india_source.get("aum_url"):
+            source_links += f" · [Current AMFI quarterly report]({india_source['aum_url']})"
+        if "US" in rotation_report["rows"]:
+            source_links += ' · [Yahoo Finance U.S. ETF quote and AUM pages](https://finance.yahoo.com/)'
+        st.caption(
+            f"Data fetched {rotation_report['timestamp']} local time. Price/volume and "
+            f"AUM source links: {source_links}. U.S. AUM is Yahoo-reported; India AUM "
+            "is the latest available AMFI quarterly average AUM. Historical signals use "
+            "Yahoo Finance adjusted daily bars."
+        )
+        for market in selected_markets:
+            rows = rotation_report["rows"].get(market, [])
+            currency = "INR" if market == "India" else "USD"
+            symbol = "₹" if market == "India" else "$"
+            st.markdown(f"### {market} — {len(rows)} qualifying signal ETFs")
+            if market == "India":
+                source = rotation_report["sources"].get("India", {})
+                st.caption(
+                    f"NSE quote timestamp: {source.get('quote_time') or 'not supplied'} · "
+                    f"published NAV date: {source.get('nav_date') or 'not supplied'} · "
+                    f"AMFI AUM report: {source.get('aum_quarter') or 'unavailable'}"
+                )
+            if not rows:
+                st.warning(
+                    "No signal ETFs passed the active AUM, price-history, and "
+                    "traded-value filters." if use_turnover_filter else
+                    "No signal ETFs passed the AUM and price-history filters."
+                )
+                missing = rotation_report["missing"].get(market, [])
+                if missing:
+                    with st.expander(f"Missing or excluded ETF data ({len(missing)})"):
+                        st.write("\n".join(missing[:60]))
+                        if len(missing) > 60:
+                            st.caption(f"Showing first 60 of {len(missing)} entries.")
+                continue
+
+            if market == "India":
+                inav_by_chart = {}
+                if use_inav_check:
+                    st.caption(
+                        "Enter live iNAV from your ETF issuer/broker. Any action that could "
+                        "start a position stays blocked unless the NSE price is within 0.5%. "
+                        "Values reset when the scan or traded-value filter changes."
+                    )
+                    editor_rows = list({row["Signal ETF"]: {
+                        "Signal ETF": _rotation_chart_url(row["Signal ETF"], market),
+                        "NSE price (₹)": row["Price"],
+                        "Live iNAV (₹) — enter from issuer/broker": None,
+                    } for row in rows}.values())
+                    edited_inav = st.data_editor(
+                        pd.DataFrame(editor_rows), hide_index=True, num_rows="fixed",
+                        disabled=["Signal ETF", "NSE price (₹)"],
+                        column_config={
+                            "Signal ETF": _rotation_chart_column("Signal ETF"),
+                            "NSE price (₹)": st.column_config.NumberColumn(format="%.2f"),
+                            "Live iNAV (₹) — enter from issuer/broker":
+                                st.column_config.NumberColumn(min_value=0.01, format="%.4f"),
+                        }, key=f"rotation_india_inav_editor_{rotation_report['scan_id']}",
+                    )
+                    inav_by_chart = dict(zip(
+                        edited_inav["Signal ETF"],
+                        edited_inav["Live iNAV (₹) — enter from issuer/broker"],
+                    ))
+                for row in rows:
+                    if use_inav_check:
+                        inav = inav_by_chart.get(_rotation_chart_url(row["Signal ETF"], market))
+                        row["Action"], row["iNAV deviation %"] = _rotation_buy_gate(row, inav)
+                    else:
+                        row["Action"], row["iNAV deviation %"] = row["Model action"], None
+
+            display = pd.DataFrame(rows).drop(
+                columns=["Market", "_kind", "_quadrant_last_week", "_stretch_last_week",
+                         "_signal_rank", "_alternative_symbols"], errors="ignore")
+            chart_display = display.copy()
+            chart_display["Signal ETF"] = [
+                _rotation_chart_url(row["Signal ETF"], market) for row in rows]
+            chart_columns = {"Signal ETF": _rotation_chart_column("Signal ETF")}
+            alt_position = chart_display.columns.get_loc("Alternatives (AUM order)") + 1
+            alternative_count = max(len(row.get("_alternative_symbols", [])) for row in rows)
+            for index in range(alternative_count):
+                label = f"Alternative {index + 1}"
+                chart_display.insert(alt_position + index, label, [
+                    _rotation_chart_url(row["_alternative_symbols"][index], market)
+                    if index < len(row.get("_alternative_symbols", [])) else None
+                    for row in rows
+                ])
+                chart_columns[label] = _rotation_chart_column(label)
+            st.dataframe(
+                chart_display, use_container_width=True, hide_index=True,
+                column_config={
+                    **chart_columns,
+                    "Quote source": st.column_config.LinkColumn(
+                        "Quote source", display_text="Source"),
+                    "Price": st.column_config.NumberColumn(
+                        "Price", format=f"{symbol}%.2f"),
+                    "NSE NAV (not iNAV)": st.column_config.NumberColumn(
+                        "NSE NAV (not iNAV)", format="₹%.4f"),
+                    "Composite": st.column_config.NumberColumn("Composite", format="%.2f"),
+                    "RS-Ratio": st.column_config.NumberColumn("RS-Ratio", format="%.3f"),
+                    "RS-Momentum 4W %": st.column_config.NumberColumn(
+                        "RS-Momentum 4W %", format="%.2f%%"),
+                    "Gap Z": st.column_config.NumberColumn("Gap Z", format="%.2f"),
+                    "% from 52W high": st.column_config.NumberColumn(
+                        "% from 52W high", format="%.1f%%"),
+                    "Weekly RSI": st.column_config.NumberColumn("Weekly RSI", format="%.1f"),
+                    "iNAV deviation %": st.column_config.NumberColumn(
+                        "iNAV deviation %", format="%.2f%%"),
+                    "Buy (~1% above S1)": st.column_config.NumberColumn(format=f"{symbol}%.2f"),
+                    "Target (~1% below R1)": st.column_config.NumberColumn(format=f"{symbol}%.2f"),
+                    "Stop (daily close < S2)": st.column_config.NumberColumn(format=f"{symbol}%.2f"),
+                },
+            )
+            st.download_button(
+                f"⬇️ Download {market} rotation table",
+                display.to_csv(index=False).encode(),
+                file_name=f"sector_rotation_{market.lower()}.csv",
+                mime="text/csv", key=f"rotation_download_{market}",
+            )
+
+            sector_rows = [row for row in rows if row["_kind"] == "sector"]
+            into = sorted(sector_rows, key=lambda row: row["Composite"], reverse=True)[:3]
+            out_of = sorted(sector_rows, key=lambda row: row["Composite"])[:3]
+            st.markdown("**Top sectors by composite:** " + (
+                " · ".join(f"{row['Bucket']} ({row['Composite']:+.2f})" for row in into)
+                if into else "No qualifying sector ETFs."))
+            st.markdown("**Weakest sectors by composite:** " + (
+                " · ".join(f"{row['Bucket']} ({row['Composite']:+.2f})" for row in out_of)
+                if out_of else "No qualifying sector ETFs."))
+
+            changes = []
+            for row in rows:
+                quadrant_change = (
+                    row["_quadrant_last_week"] != row["Quadrant"]
+                    and row["_quadrant_last_week"] != "Unavailable")
+                stretch_change = row["_stretch_last_week"] != row["Stretch"]
+                became_extreme = (row["Stretch"] in ("OVER-EXTENDED", "DEEP DIP")
+                                  and row["_stretch_last_week"] != row["Stretch"])
+                if quadrant_change or became_extreme:
+                    changes.append({
+                        "Bucket": row["Bucket"],
+                        "ETF": _rotation_chart_url(row["Signal ETF"], market),
+                        "Quadrant": (f"{row['_quadrant_last_week']} → {row['Quadrant']}"
+                                     if quadrant_change else "No change"),
+                        "Stretch": (f"{row['_stretch_last_week']} → {row['Stretch']}"
+                                    if stretch_change else row["Stretch"]),
+                    })
+            with st.expander("Changes since last week", expanded=True):
+                st.caption("Compared with five trading sessions earlier using the same indicators.")
+                if changes:
+                    st.dataframe(
+                        pd.DataFrame(changes), hide_index=True, use_container_width=True,
+                        column_config={"ETF": _rotation_chart_column("ETF")},
+                    )
+                else:
+                    st.caption("No quadrant moves or new over-extended/deep-dip flags.")
+
+            gold = next((row for row in rows if row["Bucket"] == "Gold"), None)
+            benchmark = "SPY" if market == "US" else "NIFTYBEES"
+            if gold:
+                strength = "above" if gold["Quadrant"] in ("LEADING", "WEAKENING") else "below"
+                momentum = "improving" if gold["Quadrant"] in ("LEADING", "IMPROVING") else "fading"
+                st.markdown(
+                    f"**Gold vs [{benchmark}]({_rotation_chart_url(benchmark, market)}):** "
+                    f"[{gold['Signal ETF']}]({_rotation_chart_url(gold['Signal ETF'], market)}) "
+                    f"is {strength} its "
+                    f"10-week relative-strength average and {momentum} vs the benchmark "
+                    f"(weekly quadrant: {gold['Quadrant']})."
+                )
+            else:
+                st.markdown(f"**Gold vs {benchmark}:** no qualifying gold ETF/data available.")
+
+            missing = rotation_report["missing"].get(market, [])
+            if missing:
+                with st.expander(f"Missing or excluded ETF data ({len(missing)})"):
+                    st.write("\n".join(missing[:60]))
+                    if len(missing) > 60:
+                        st.caption(f"Showing first 60 of {len(missing)} entries.")
+
+        st.caption(
+            "Support/resistance levels use daily swing highs/lows, 50/200-DMA and "
+            "nearby round numbers. Buy = 1% above S1; target = 1% below R1; stop = "
+            "daily close below S2. Scale exits in thirds. India: use GTT and consider "
+            "live iNAV; U.S.: use GTC/OCO. The India top-5 delivery column is explicitly "
+            "unavailable on dips because the NSE ETF feed does not provide constituent "
+            "holdings; it is not inferred. "
+            "ETFs below AUM limits or with missing price history are excluded; traded-value "
+            "limits apply only when enabled. "
+            "Not investment advice."
+        )
 
 with tab_swp:
     # ===== SWP Exit — mirror of the Supertrend SIP-entry logic =====

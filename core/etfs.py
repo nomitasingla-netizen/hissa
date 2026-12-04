@@ -32,9 +32,11 @@ DEFAULT_BENCHMARKS = {
 }
 
 DEFAULT_US_ETFS = {
+    "SPY": "S&P 500",
     "XLK": "Technology",
     "XLF": "Financials",
     "XLE": "Energy",
+    "XOP": "Oil & Gas Exploration & Production",
     "XLV": "Health Care",
     "XLI": "Industrials",
     "XLY": "Consumer Discretionary",
@@ -44,10 +46,13 @@ DEFAULT_US_ETFS = {
     "XLRE": "Real Estate",
     "XLC": "Communication Services",
     "SMH": "Semiconductors",
+    "IGV": "Software",
     "XBI": "Biotech",
     "KRE": "Regional Banks",
+    "ITA": "Aerospace & Defense",
     "ITB": "Home Builders",
     "GDX": "Gold Miners",
+    "SLV": "Silver",
     "QQQ": "Nasdaq 100",
     "QQQM": "Nasdaq 100 (Mini)",
     "VGT": "Vanguard Info Tech",
@@ -60,11 +65,13 @@ DEFAULT_INDIA_ETFS = {
     "NIFTYBEES.NS": "Nifty 50 (Broad)",
     "JUNIORBEES.NS": "Nifty Next 50",
     "BANKBEES.NS": "Banking",
+    "PVTBANIETF.NS": "Private Banks",
     "ITBEES.NS": "IT",
     "PHARMABEES.NS": "Pharma",
     "PSUBNKBEES.NS": "PSU Banks",
     "AUTOBEES.NS": "Auto",
     "FMCGIETF.NS": "FMCG",
+    "OILIETF.NS": "Oil & Gas",
     "METALIETF.NS": "Metals",
     "INFRABEES.NS": "Infrastructure",
     "CONSUMBEES.NS": "Consumption",
@@ -73,7 +80,9 @@ DEFAULT_INDIA_ETFS = {
     "MID150BEES.NS": "Midcap 150",
     "MOSMALL250.NS": "Smallcap 250",
     "CPSEETF.NS": "CPSE (PSU)",
+    "ICICIB22.NS": "Bharat 22",
     "MOREALTY.NS": "Realty",
+    "SILVERBEES.NS": "Silver",
 }
 
 _DEFAULTS = {

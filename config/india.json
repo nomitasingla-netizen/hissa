@@ -4,11 +4,13 @@
     "NIFTYBEES.NS": "Nifty 50 (Broad)",
     "JUNIORBEES.NS": "Nifty Next 50",
     "BANKBEES.NS": "Banking",
+    "PVTBANIETF.NS": "Private Banks",
     "ITBEES.NS": "IT",
     "PHARMABEES.NS": "Pharma",
     "PSUBNKBEES.NS": "PSU Banks",
     "AUTOBEES.NS": "Auto",
     "FMCGIETF.NS": "FMCG",
+    "OILIETF.NS": "Oil & Gas",
     "METALIETF.NS": "Metals",
     "INFRABEES.NS": "Infrastructure",
     "CONSUMBEES.NS": "Consumption",
@@ -17,6 +19,7 @@
     "MID150BEES.NS": "Midcap 150",
     "MOSMALL250.NS": "Smallcap 250",
     "CPSEETF.NS": "CPSE (PSU)",
+    "ICICIB22.NS": "Bharat 22",
     "MOREALTY.NS": "Realty",
     "MODEFENCE.NS": "Defence",
     "HDFCAMC.NS": "HDFCAMC",
@@ -30,6 +33,7 @@
     "CDSL.NS":"CDSL",
     "SMALLCAP.NS":"SMALLCAP",
     "GOLDBEES.NS":"GOLDBEES",
+    "SILVERBEES.NS": "Silver",
     "BFSI.NS":"BFSI"	
   }
 }
