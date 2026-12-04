@@ -8,3 +8,6 @@ alert_config.json
 # Local Streamlit runtime logs
 streamlit.stdout.log
 streamlit.stderr.log
+
+# Local option-chain OI / PCR snapshots
+option_snapshots/

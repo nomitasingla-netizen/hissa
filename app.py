@@ -30,6 +30,7 @@ import core.alerts as alertmod
 import core.flows as flows
 import core.rotation as rotation
 import core.trend_entry as trend_entry
+import core.options as optmod
 
 st.set_page_config(page_title="Sector Breakout Scanner", layout="wide", page_icon="📈")
 
@@ -2309,8 +2310,8 @@ def _days_held(hist) -> int:
 
 
 SHOW_SIP_TAB = False  # SIP & Exit Plan tab hidden; flip to True to restore it
-tab_st, tab_swp, tab_trend_entry, tab_rotation, tab_etf_trade, tab_dump, tab_watch, tab_ipo_ath, tab_exit, tab_trigger, tab1, tab2, tab3, tab_rate, tab_life, tab_flows, tab4, tab5, tab6, tab7, tab_alerts = st.tabs(
-    ["🔀 Supertrend Reversal", "🏧 SWP Exit — Supertrend", "🛡️ Trend Entry (safer)", "🧭 Sector Rotation",
+tab_opt, tab_st, tab_swp, tab_trend_entry, tab_rotation, tab_etf_trade, tab_dump, tab_watch, tab_ipo_ath, tab_exit, tab_trigger, tab1, tab2, tab3, tab_rate, tab_life, tab_flows, tab4, tab5, tab6, tab7, tab_alerts = st.tabs(
+    ["📊 Option Chain & PCR", "🔀 Supertrend Reversal", "🏧 SWP Exit — Supertrend", "🛡️ Trend Entry (safer)", "🧭 Sector Rotation",
      "🛒 ETF Buying & Selling Instructions",
      "📥 Dump Screen — Supertrend", "⭐ Watchlist — Supertrend",
      "🏆 IPO near ATH — Supertrend",
@@ -2382,6 +2383,418 @@ def _trend_entry_universe(market: str) -> tuple[list[str], str | None]:
         else:
             tickers = [t for t in tickers if kinds[t] in ("ETF", None)]
     return tickers, note
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def cached_option_expiries(ticker: str, market: str = "US") -> tuple[str, ...]:
+    if market == "India":
+        return optmod.nse_expiries(ticker)
+    import yfinance as yf
+    return tuple(yf.Ticker(ticker).options or ())
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def cached_option_chain(ticker: str, expiry: str, market: str = "US"
+                        ) -> tuple[pd.DataFrame, float | None, str | None]:
+    if market == "India":
+        return optmod.nse_option_chain(ticker, expiry)
+    import yfinance as yf
+    oc = yf.Ticker(ticker).option_chain(expiry)
+    spot = (oc.underlying or {}).get("regularMarketPrice")
+    return optmod.merge_chain(oc.calls, oc.puts), (float(spot) if spot else None), None
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def cached_underlying_vwap(ticker: str, market: str = "US", chain_timestamp: str | None = None
+                           ) -> tuple[float | None, float | None]:
+    """(VWAP, last price) from NSE quotes or Yahoo 5-minute bars."""
+    if market == "India":
+        try:
+            return optmod.nse_underlying_vwap(ticker, chain_timestamp)
+        except optmod.NSEOptionsError:
+            return None, None
+    import yfinance as yf
+    df = yf.Ticker(ticker).history(period="5d", interval="5m")
+    if df is None or df.empty:
+        return None, None
+    return optmod.vwap_today(df), float(df["Close"].iloc[-1])
+
+
+def _opt_style(view: pd.DataFrame, atm: float, side: str):
+    """Highlight the ATM strike, the max-OI cell and +/- change in OI."""
+    oi_col, chg_col = "Open Int", "Change in OI"
+    max_oi = view[oi_col].max()
+
+    def _row(r):
+        styles = [""] * len(r)
+        cols = list(r.index)
+        if r["Strike"] == atm:
+            styles[cols.index("Strike")] = "background-color:#1f5fbf;color:white;font-weight:bold"
+        if max_oi and r[oi_col] == max_oi:
+            styles[cols.index(oi_col)] = "background-color:#1f5fbf;color:white;font-weight:bold"
+        v = r[chg_col]
+        if pd.notna(v) and v != 0:
+            styles[cols.index(chg_col)] = ("background-color:#2e9e4f;color:white" if v > 0
+                                           else "background-color:#d9412b;color:white")
+        return styles
+
+    fmt = {"Strike": "{:,.2f}", "Last": "{:,.2f}", "Open Int": "{:,.0f}",
+           "Change in OI": lambda v: "—" if pd.isna(v) else f"{v:+,.0f}",
+           "Volume": "{:,.0f}", "IV %": lambda v: "—" if pd.isna(v) else f"{v:.1f}",
+           "PCR (OI)": lambda v: "—" if pd.isna(v) else f"{v:.2f}"}
+    return view.style.apply(_row, axis=1).format(
+        {k: v for k, v in fmt.items() if k in view.columns})
+
+
+def _vwap_alert(prox: dict, spot: float, vwap: float, pcr_signal: str, beep: bool) -> None:
+    """Blinking banner (+ optional Web-Audio beep) when price is at VWAP."""
+    import time
+    import streamlit.components.v1 as components
+    hint = ("testing VWAP from above — support; a hold with put-heavy PCR favours a bounce"
+            if prox["side"] == "above" else
+            "testing VWAP from below — resistance; a reclaim with rising PCR favours a breakout")
+    st.markdown(
+        """<style>@keyframes vwapblink{0%,100%{background:#fff3b0;box-shadow:0 0 6px #ffd400}
+        50%{background:#ffd400;box-shadow:0 0 22px #ffb300}}
+        .vwap-alert{animation:vwapblink 1s ease-in-out infinite;border:2px solid #e0a800;
+        border-radius:8px;padding:10px 14px;color:#3b2f00;font-weight:600;margin:6px 0}</style>"""
+        f"<div class='vwap-alert'>🔔 PRICE AT VWAP — {spot:,.2f} vs VWAP {vwap:,.2f} "
+        f"({prox['gap_pct']:+.2f}%) · {hint} · PCR signal: {pcr_signal}</div>",
+        unsafe_allow_html=True)
+    if beep:
+        # Timestamp forces a fresh iframe so the beep replays on every refresh.
+        components.html(
+            f"""<script>/*{time.time()}*/
+            try {{
+              const ctx = new (window.AudioContext || window.webkitAudioContext)();
+              [0, 0.35, 0.7].forEach(t => {{
+                const o = ctx.createOscillator(), g = ctx.createGain();
+                o.type = "sine"; o.frequency.value = 880;
+                g.gain.setValueAtTime(0.25, ctx.currentTime + t);
+                g.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + t + 0.25);
+                o.connect(g); g.connect(ctx.destination);
+                o.start(ctx.currentTime + t); o.stop(ctx.currentTime + t + 0.25);
+              }});
+            }} catch (e) {{}}
+            </script>""",
+            height=0)
+
+
+def _render_option_chain(ticker: str, expiry: str, n_strikes: int, log_it: bool,
+                         alert: dict | None = None, market: str = "US") -> None:
+    import altair as alt
+    try:
+        chain, spot, source_timestamp = cached_option_chain(ticker, expiry, market)
+    except Exception as exc:
+        st.error(f"Could not load the {ticker} {expiry} chain: {exc}")
+        return
+    try:
+        vwap, last = cached_underlying_vwap(ticker, market, source_timestamp)
+    except Exception:
+        vwap, last = None, None
+    spot = spot or last
+    if chain.empty or not spot:
+        st.warning("Option chain or underlying price unavailable.")
+        return
+
+    now = optmod.now_market(market)
+    snapshot_ticker = optmod.nse_symbol(ticker) + ".NS" if market == "India" else ticker
+    base_date = None
+    if market == "India":
+        full = chain
+    else:
+        baseline, base_date = optmod.load_baseline(snapshot_ticker, expiry, now)
+        full = optmod.add_change_in_oi(chain, baseline)
+    view = optmod.strike_window(full, spot, int(n_strikes))
+    atm = optmod.atm_strike(view["strike"], spot)
+    s_win = optmod.summarize(view, spot, vwap)
+    s_all = optmod.summarize(full, spot, vwap)
+    if log_it:
+        if market == "US":
+            optmod.save_strike_snapshot(snapshot_ticker, expiry, chain, now)
+        log = optmod.append_log(snapshot_ticker, expiry, s_win, now)
+    else:
+        log = optmod.load_log(snapshot_ticker, expiry)
+        log = log[log["time"].astype(str).str.startswith(f"{now:%Y-%m-%d}")]
+
+    zone = "IST" if market == "India" else "ET"
+    source = (f"NSE as of {source_timestamp} IST" if source_timestamp else "NSE timestamp unavailable") \
+        if market == "India" else "Yahoo Finance"
+    st.markdown(f"#### {ticker} option data — expiry {expiry} · {source} · checked {now:%H:%M} {zone}")
+    if market == "US" and s_all["call_oi"] + s_all["put_oi"] < s_all["call_vol"] + s_all["put_vol"]:
+        st.warning("Yahoo is reporting little or no open interest for this expiry "
+                   "(common before the U.S. open or on expiry day). OI-based PCR, support/"
+                   "resistance and max pain are unreliable until it refreshes.")
+    prox = optmod.vwap_proximity(spot, vwap, alert["pct"]) if alert else None
+    nse_open = market != "India" or optmod.nse_session_is_open(source_timestamp, now)
+    if market == "India" and vwap is None:
+        st.caption("NSE VWAP is unavailable for this underlying. Indices are not traded, "
+                   "and NSE cash quotes may be unavailable; the VWAP alert and option signal are disabled.")
+    elif alert and alert["on"] and prox and not nse_open:
+        st.caption("VWAP alert suspended outside regular NSE hours (weekdays 09:15–15:30 IST) "
+                   "or when the exchange timestamp is missing or over 15 minutes old.")
+    elif alert and alert["on"] and prox and prox["near"]:
+        _vwap_alert(prox, spot, vwap, s_win["signal"], alert["beep"])
+    elif alert and alert["on"] and prox:
+        st.caption(f"VWAP alert armed — price is {prox['gap_pct']:+.2f}% from VWAP "
+                   f"(fires within ±{alert['pct']:.2f}%).")
+    k = st.columns(7)
+    k[0].metric("Spot", f"{spot:,.2f}")
+    vwap_label = "VWAP (latest NSE session)" if market == "India" else "VWAP (today)"
+    k[1].metric(vwap_label, f"{vwap:,.2f}" if vwap else "—",
+                f"{(spot / vwap - 1) * 100:+.2f}%" if vwap else None)
+    def pcr_value(value):
+        return f"{value:.2f}" if value is not None else "—"
+
+    k[2].metric("PCR (OI)", pcr_value(s_win["pcr_oi"]),
+                help=f"Whole chain: {pcr_value(s_all['pcr_oi'])}")
+    k[3].metric("PCR (Volume)", pcr_value(s_win["pcr_vol"]),
+                help=f"Whole chain: {pcr_value(s_all['pcr_vol'])}")
+    k[4].metric("PCR (Δ OI)", pcr_value(s_win["pcr_chg_oi"]),
+                help="Put change in OI ÷ call change in OI vs the previous session.")
+    k[5].metric("Max pain", f"{optmod.max_pain(full):,.2f}" if optmod.max_pain(full) else "—")
+    k[6].metric("Option signal", {"BUY": "🟢 BUY", "SELL": "🔴 SELL",
+                                  "NEUTRAL": "⚪ NEUTRAL"}.get(s_win["signal"], "—"))
+    atm_iv = optmod.atm_implied_volatility(full, spot)
+    st.markdown("#### IV strategy guide")
+    iv_cols = st.columns([1, 3])
+    iv_value = f"{atm_iv:.1f}%" if atm_iv is not None and atm_iv >= 1 else "—"
+    iv_cols[0].metric("ATM implied volatility", iv_value,
+                      help="Annualized implied volatility averaged across the nearest-strike call and put.")
+    iv_cols[1].info(
+        "**IV high (relative to its own history):** consider a short put only if you "
+        "understand the margin and settlement obligations; avoid paying a high premium to buy calls.\n\n"
+        "**IV low (relative to its own history):** a long call may be cheaper in volatility terms.\n\n"
+        "This feed provides current IV, not historical IV rank/percentile, so the displayed "
+        "ATM IV alone cannot determine whether volatility is high or low. Short puts can "
+        "incur substantial losses and assignment risk."
+    )
+    if atm_iv is not None and atm_iv < 1:
+        st.warning(f"{'NSE' if market == 'India' else 'Yahoo'} returned near-zero ATM implied volatility for this chain; "
+                   "treat the IV reading as unavailable and don't infer that IV is low.")
+    st.caption(
+        f"Resistance (max call OI): **{s_win['max_call_oi_strike'] or '—'}** · "
+        f"Support (max put OI): **{s_win['max_put_oi_strike'] or '—'}** · "
+        + ("Change in OI is provided by NSE." if market == "India" else
+           f"Change in OI vs snapshot of **{base_date}**." if base_date else
+           "Change in OI appears after a snapshot from an earlier session exists "
+           "(open this tab on two different days).")
+    )
+
+    cols = st.columns(2)
+    for col, side, title, color in ((cols[0], "c", "CALL OPTION", "#2e9e4f"),
+                                    (cols[1], "p", "PUT OPTION", "#7a1f2b")):
+        tbl = pd.DataFrame({
+            "Strike": view["strike"], "Last": view[f"{side}_last"],
+            "Open Int": view[f"{side}_oi"], "Change in OI": view[f"{side}_chg_oi"],
+            "Volume": view[f"{side}_volume"], "IV %": view[f"{side}_iv"] * 100,
+        }).sort_values("Strike", ascending=False)
+        col.markdown(f"<div style='background:{color};color:white;text-align:center;"
+                     f"font-weight:bold;padding:4px'>{ticker} {title}</div>",
+                     unsafe_allow_html=True)
+        col.dataframe(_opt_style(tbl, atm, side), hide_index=True, use_container_width=True,
+                      height=min(38 + 35 * len(tbl), 640))
+        chg = view[f"{side}_chg_oi"]
+        col.markdown(
+            f"**Total** — OI {view[f'{side}_oi'].sum():,.0f} · "
+            f"ΔOI {('—' if chg.isna().all() else f'{chg.sum():+,.0f}')} · "
+            f"Volume {view[f'{side}_volume'].sum():,.0f}")
+
+    st.markdown("#### Intraday data")
+    if log.empty:
+        st.info("No snapshots yet today — turn on **Save snapshots** (and auto-refresh) "
+                "to build the intraday PCR table and chart.")
+    else:
+        lg = log.copy()
+        for c in ("call_vol", "put_vol", "pcr_vol", "pcr_oi", "pcr_chg_oi", "vwap", "spot"):
+            lg[c] = pd.to_numeric(lg[c], errors="coerce")
+        lg["Time"] = lg["time"].astype(str).str[-5:]
+        intraday = pd.DataFrame({
+            "Time": lg["Time"], "Call Vol": lg["call_vol"], "Put Vol": lg["put_vol"],
+            "Diff (P−C vol)": lg["put_vol"] - lg["call_vol"], "PCR (Vol)": lg["pcr_vol"],
+            "PCR (OI)": lg["pcr_oi"], "PCR (ΔOI)": lg["pcr_chg_oi"],
+            "Option Signal": lg["signal"], "VWAP": lg["vwap"], "Price": lg["spot"],
+            "Price vs VWAP": [("Above" if p >= v else "Below") if pd.notna(v) else "—"
+                              for p, v in zip(lg["spot"], lg["vwap"])],
+        }).iloc[::-1]
+        st.dataframe(
+            intraday.style.map(
+                lambda v: ("background-color:#2e9e4f;color:white" if v == "BUY" else
+                           "background-color:#d9412b;color:white" if v == "SELL" else ""),
+                subset=["Option Signal"]).format(
+                {"Call Vol": "{:,.0f}", "Put Vol": "{:,.0f}", "Diff (P−C vol)": "{:+,.0f}",
+                 "PCR (Vol)": "{:.2f}", "PCR (OI)": "{:.2f}", "PCR (ΔOI)": "{:.2f}",
+                 "VWAP": "{:,.2f}", "Price": "{:,.2f}"}, na_rep="—"),
+            hide_index=True, use_container_width=True)
+
+    st.markdown("#### PCR charts")
+    ch = st.columns(2)
+    if len(log) >= 1:
+        lg = log.copy()
+        lg["time"] = pd.to_datetime(lg["time"])
+        for c in ("pcr_vol", "pcr_oi", "pcr_chg_oi", "spot"):
+            lg[c] = pd.to_numeric(lg[c], errors="coerce")
+        pcr_long = lg.melt("time", ["pcr_vol", "pcr_oi", "pcr_chg_oi"], "PCR", "value").dropna()
+        pcr_long["PCR"] = pcr_long["PCR"].map(
+            {"pcr_vol": "PCR (Volume)", "pcr_oi": "PCR (OI)", "pcr_chg_oi": "PCR (ΔOI)"})
+        base = alt.Chart(pcr_long).encode(x=alt.X("time:T", title=f"Time ({zone})"))
+        lines = base.mark_line(point=True).encode(
+            y=alt.Y("value:Q", title="PCR"), color="PCR:N",
+            tooltip=["time:T", "PCR:N", alt.Tooltip("value:Q", format=".2f")])
+        rules = alt.Chart(pd.DataFrame({"y": [optmod.BEAR_PCR, 1.0, optmod.BULL_PCR]})).mark_rule(
+            strokeDash=[4, 4], color="gray").encode(y="y:Q")
+        price = alt.Chart(lg).mark_line(color="#f2a900", strokeWidth=2).encode(
+            x="time:T", y=alt.Y("spot:Q", title="Price", scale=alt.Scale(zero=False)),
+            tooltip=["time:T", alt.Tooltip("spot:Q", format=",.2f")])
+        ch[0].markdown("**Intraday PCR vs price** (dashed: 0.8 / 1.0 / 1.2)")
+        ch[0].altair_chart(alt.layer(lines + rules, price).resolve_scale(y="independent"),
+                           use_container_width=True)
+    else:
+        ch[0].info("Intraday PCR chart appears after the first saved snapshot.")
+
+    sw = view.assign(
+        **{"PCR (OI)": view["p_oi"] / view["c_oi"].where(view["c_oi"] > 0),
+           "PCR (Volume)": view["p_volume"] / view["c_volume"].where(view["c_volume"] > 0)})
+    sw_long = sw.melt("strike", ["PCR (OI)", "PCR (Volume)"], "PCR", "value").dropna()
+    ch[1].markdown("**Strike-wise PCR** (put ÷ call; > 1 = put-heavy support)")
+    ch[1].altair_chart(
+        alt.Chart(sw_long).mark_bar().encode(
+            x=alt.X("strike:O", title="Strike"), xOffset="PCR:N",
+            y=alt.Y("value:Q", title="PCR"), color="PCR:N",
+            tooltip=["strike", "PCR", alt.Tooltip("value:Q", format=".2f")])
+        + alt.Chart(pd.DataFrame({"y": [1.0]})).mark_rule(strokeDash=[4, 4], color="gray")
+        .encode(y="y:Q"),
+        use_container_width=True)
+
+    oi_long = view.melt("strike", ["c_oi", "p_oi"], "side", "OI")
+    oi_long["side"] = oi_long["side"].map({"c_oi": "Call OI", "p_oi": "Put OI"})
+    st.markdown(f"**Open interest by strike** (ATM {atm:,.2f}; resistance = tallest call bar, "
+                "support = tallest put bar)")
+    st.altair_chart(
+        alt.Chart(oi_long).mark_bar().encode(
+            x=alt.X("strike:O", title="Strike"), y="OI:Q",
+            color=alt.Color("side:N", scale=alt.Scale(range=["#2e9e4f", "#7a1f2b"])),
+            xOffset="side:N", tooltip=["strike", "side", alt.Tooltip("OI:Q", format=",")]),
+        use_container_width=True)
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def cached_pcr_by_expiry(ticker: str, expiries: tuple[str, ...], market: str = "US") -> pd.DataFrame:
+    rows = []
+    for e in expiries:
+        try:
+            chain, spot, _ = cached_option_chain(ticker, e, market)
+        except Exception:
+            continue
+        s = optmod.summarize(chain, spot or 0, None)
+        rows.append({"Expiry": e, "PCR (OI)": s["pcr_oi"], "PCR (Volume)": s["pcr_vol"],
+                     "Call OI": s["call_oi"], "Put OI": s["put_oi"],
+                     "Call Vol": s["call_vol"], "Put Vol": s["put_vol"],
+                     "Max pain": optmod.max_pain(chain)})
+    return pd.DataFrame(rows)
+
+
+with tab_opt:
+    st.subheader("📊 Option Chain & PCR")
+    st.caption(
+        "Calls and puts around the at-the-money strike with open interest, change in OI, "
+        "volume and IV, plus **PCR by OI, by volume and by change in OI**. Signal: "
+        f"**BUY** when PCR ≥ {optmod.BULL_PCR} and price ≥ VWAP · **SELL** when PCR ≤ "
+        f"{optmod.BEAR_PCR} and price < VWAP (uses ΔOI PCR when available, else volume PCR). "
+        "Sources: NSE for India and Yahoo Finance for US options."
+    )
+    opt_choice = st.radio("Options market", ["Auto", "India (NSE)", "US (Yahoo)"],
+                          horizontal=True, key="opt_market")
+    st.caption("For NSE enter an F&O symbol such as NIFTY, BANKNIFTY or RELIANCE.NS. "
+               "Auto recognizes NSE index names and .NS symbols; select India for other NSE symbols.")
+    oc_c = st.columns([2, 1, 2, 1, 1, 1])
+    opt_ticker = oc_c[0].text_input("Ticker", value="SMH", key="opt_ticker").strip().upper()
+    opt_n = oc_c[1].number_input("Number of strikes", min_value=5, max_value=80, value=15,
+                                 step=1, key="opt_n")
+    opt_market = ("India" if opt_choice == "India (NSE)" or
+                  (opt_choice == "Auto" and optmod.is_nse_ticker(opt_ticker)) else "US")
+    opt_expiries, opt_error = (), None
+    if opt_ticker:
+        try:
+            opt_expiries = cached_option_expiries(opt_ticker, opt_market)
+        except Exception as exc:
+            opt_error = str(exc)
+        if opt_choice == "Auto" and opt_market == "US" and not opt_expiries:
+            try:
+                india_expiries = cached_option_expiries(opt_ticker, "India")
+                if india_expiries:
+                    opt_market, opt_expiries, opt_error = "India", india_expiries, None
+            except Exception as exc:
+                opt_error = opt_error or str(exc)
+    if not opt_ticker:
+        st.info("Enter a ticker to load its option chain.")
+    elif not opt_expiries:
+        st.warning(f"No option expiries available for **{opt_ticker}**. The symbol may not "
+                   "have listed options, or the data source may be unavailable.")
+        if opt_error:
+            st.caption(f"Data source: {opt_error}")
+    else:
+        st.caption("Source: NSE · OI changes from the exchange · times in IST." if opt_market == "India"
+                   else "Source: Yahoo Finance · US option data may be delayed · times in ET.")
+        _today = f"{optmod.now_market(opt_market):%Y-%m-%d}"
+        _default_exp = next((i for i, e in enumerate(opt_expiries)
+                             if (e >= _today if opt_market == "India" else e > _today)), 0)
+        opt_exp = oc_c[2].selectbox("Expiry", opt_expiries, index=_default_exp,
+                                    key=f"opt_exp_{opt_market}_{opt_ticker}",
+                                    help="Defaults to the nearest eligible expiry.")
+        opt_log = oc_c[3].toggle("Save snapshots", value=True, key="opt_log",
+                                 help="Stores local PCR history. Yahoo OI changes use earlier "
+                                      "snapshots; NSE provides its own OI changes.")
+        opt_auto = oc_c[4].radio("Auto-refresh", ["Off", "1 min", "5 min", "15 min"],
+                                 key="opt_auto")
+        if oc_c[5].button("🔄 Refresh", key="opt_refresh"):
+            cached_option_expiries.clear()
+            cached_option_chain.clear()
+            cached_underlying_vwap.clear()
+            cached_pcr_by_expiry.clear()
+
+        every = {"Off": None, "1 min": "1m", "5 min": "5m", "15 min": "15m"}[opt_auto]
+        al_c = st.columns([1, 1, 2, 3])
+        opt_alert = {
+            "on": al_c[0].toggle("🔔 VWAP alert", value=True, key="opt_vwap_alert",
+                                 help="Blinking banner when price comes close to VWAP."),
+            "beep": al_c[1].toggle("🔊 Beep", value=True, key="opt_vwap_beep",
+                                   help="Plays a beep in the browser when the alert fires."),
+            "pct": al_c[2].number_input("Alert when within ± % of VWAP", min_value=0.01,
+                                        max_value=2.0, value=0.15, step=0.05, format="%.2f",
+                                        key="opt_vwap_pct"),
+        }
+        if opt_alert["on"] and not every:
+            al_c[3].caption("Turn on **Auto-refresh** so the alert re-checks price on its own.")
+
+        @st.fragment(run_every=every)
+        def _opt_fragment():
+            if every:
+                cached_option_chain.clear()
+                cached_underlying_vwap.clear()
+            _render_option_chain(opt_ticker, opt_exp, int(opt_n), opt_log, opt_alert, opt_market)
+
+        _opt_fragment()
+
+        with st.expander("PCR across expiries"):
+            n_exp = (st.slider("Expiries", 2, min(16, len(opt_expiries)),
+                               min(8, len(opt_expiries)), key="opt_n_exp")
+                     if len(opt_expiries) > 2 else len(opt_expiries))
+            load_expiries = (st.checkbox("Load NSE expiry comparison", key="opt_nse_compare")
+                             if opt_market == "India" else True)
+            by_exp = (cached_pcr_by_expiry(opt_ticker, tuple(opt_expiries[:n_exp]), opt_market)
+                      if load_expiries else pd.DataFrame())
+            if not by_exp.empty:
+                import altair as alt
+                long = by_exp.melt("Expiry", ["PCR (OI)", "PCR (Volume)"], "PCR", "value").dropna()
+                st.altair_chart(
+                    alt.Chart(long).mark_line(point=True).encode(
+                        x=alt.X("Expiry:O"), y=alt.Y("value:Q", title="PCR"), color="PCR:N",
+                        tooltip=["Expiry", "PCR", alt.Tooltip("value:Q", format=".2f")]),
+                    use_container_width=True)
+                st.dataframe(by_exp, hide_index=True, use_container_width=True)
+    st.caption("PCR compares put and call activity; it does not identify buyers versus sellers "
+               "or guarantee support or resistance. Not investment advice.")
 
 
 with tab_trend_entry:
