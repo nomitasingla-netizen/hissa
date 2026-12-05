@@ -2509,9 +2509,13 @@ def _render_option_chain(ticker: str, expiry: str, n_strikes: int, log_it: bool,
     atm = optmod.atm_strike(view["strike"], spot)
     s_win = optmod.summarize(view, spot, vwap)
     s_all = optmod.summarize(full, spot, vwap)
-    if log_it:
-        if market == "US":
-            optmod.save_strike_snapshot(snapshot_ticker, expiry, chain, now)
+    session_open = (optmod.nse_session_is_open(source_timestamp, now) if market == "India"
+                    else optmod.us_session_is_open(now))
+    oi_ok = optmod.oi_is_reliable(chain)
+    if log_it and market == "US" and oi_ok:
+        # Only a chain with real OI may become tomorrow's change-in-OI baseline.
+        optmod.save_strike_snapshot(snapshot_ticker, expiry, chain, now)
+    if log_it and session_open:
         log = optmod.append_log(snapshot_ticker, expiry, s_win, now)
     else:
         log = optmod.load_log(snapshot_ticker, expiry)
@@ -2521,18 +2525,22 @@ def _render_option_chain(ticker: str, expiry: str, n_strikes: int, log_it: bool,
     source = (f"NSE as of {source_timestamp} IST" if source_timestamp else "NSE timestamp unavailable") \
         if market == "India" else "Yahoo Finance"
     st.markdown(f"#### {ticker} option data — expiry {expiry} · {source} · checked {now:%H:%M} {zone}")
-    if market == "US" and s_all["call_oi"] + s_all["put_oi"] < s_all["call_vol"] + s_all["put_vol"]:
+    if market == "US" and not oi_ok:
         st.warning("Yahoo is reporting little or no open interest for this expiry "
                    "(common before the U.S. open or on expiry day). OI-based PCR, support/"
-                   "resistance and max pain are unreliable until it refreshes.")
+                   "resistance and max pain are unreliable until it refreshes, and this "
+                   "chain is not saved as a change-in-OI baseline.")
+    if not session_open:
+        st.info("Market closed — price, VWAP and the option signal are from the last session, "
+                "and no intraday snapshots are logged until the next session opens.")
     prox = optmod.vwap_proximity(spot, vwap, alert["pct"]) if alert else None
-    nse_open = market != "India" or optmod.nse_session_is_open(source_timestamp, now)
     if market == "India" and vwap is None:
         st.caption("NSE VWAP is unavailable for this underlying. Indices are not traded, "
                    "and NSE cash quotes may be unavailable; the VWAP alert and option signal are disabled.")
-    elif alert and alert["on"] and prox and not nse_open:
-        st.caption("VWAP alert suspended outside regular NSE hours (weekdays 09:15–15:30 IST) "
-                   "or when the exchange timestamp is missing or over 15 minutes old.")
+    elif alert and alert["on"] and prox and not session_open:
+        st.caption("VWAP alert suspended outside regular hours "
+                   + ("(weekdays 09:15–15:30 IST, exchange timestamp under 15 minutes old)."
+                      if market == "India" else "(weekdays 09:30–16:00 ET)."))
     elif alert and alert["on"] and prox and prox["near"]:
         _vwap_alert(prox, spot, vwap, s_win["signal"], alert["beep"])
     elif alert and alert["on"] and prox:
@@ -2540,7 +2548,8 @@ def _render_option_chain(ticker: str, expiry: str, n_strikes: int, log_it: bool,
                    f"(fires within ±{alert['pct']:.2f}%).")
     k = st.columns(7)
     k[0].metric("Spot", f"{spot:,.2f}")
-    vwap_label = "VWAP (latest NSE session)" if market == "India" else "VWAP (today)"
+    vwap_label = ("VWAP (latest NSE session)" if market == "India"
+                  else "VWAP (today)" if session_open else "VWAP (last session)")
     k[1].metric(vwap_label, f"{vwap:,.2f}" if vwap else "—",
                 f"{(spot / vwap - 1) * 100:+.2f}%" if vwap else None)
     def pcr_value(value):
@@ -2550,11 +2559,18 @@ def _render_option_chain(ticker: str, expiry: str, n_strikes: int, log_it: bool,
                 help=f"Whole chain: {pcr_value(s_all['pcr_oi'])}")
     k[3].metric("PCR (Volume)", pcr_value(s_win["pcr_vol"]),
                 help=f"Whole chain: {pcr_value(s_all['pcr_vol'])}")
-    k[4].metric("PCR (Δ OI)", pcr_value(s_win["pcr_chg_oi"]),
-                help="Put change in OI ÷ call change in OI vs the previous session.")
-    k[5].metric("Max pain", f"{optmod.max_pain(full):,.2f}" if optmod.max_pain(full) else "—")
+    k[4].metric("PCR (Δ OI)", s_win["chg_oi_label"] or "—",
+                help="Put change in OI ÷ call change in OI vs the previous session. When one "
+                     "side adds OI and the other cuts it, the ratio is undefined, so the "
+                     "direction is shown instead: puts added · calls cut counts as bullish "
+                     "(PCR above 1.2), calls added · puts cut as bearish (PCR below 0.8).")
+    pain = optmod.max_pain(full)
+    k[5].metric("Max pain", f"{pain:,.2f}" if pain else "—")
     k[6].metric("Option signal", {"BUY": "🟢 BUY", "SELL": "🔴 SELL",
-                                  "NEUTRAL": "⚪ NEUTRAL"}.get(s_win["signal"], "—"))
+                                  "NEUTRAL": "⚪ NEUTRAL"}.get(s_win["signal"], "—"),
+                help=f"Based on {'change-in-OI' if s_win['signal_basis'] == 'ΔOI' else 'volume'} "
+                     "PCR and price vs VWAP."
+                     + ("" if session_open else " Market closed: last-session values."))
     atm_iv = optmod.atm_implied_volatility(full, spot)
     st.markdown("#### IV strategy guide")
     iv_cols = st.columns([1, 3])

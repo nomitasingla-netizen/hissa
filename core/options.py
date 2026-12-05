@@ -271,6 +271,40 @@ def add_change_in_oi(chain: pd.DataFrame, baseline: pd.DataFrame | None) -> pd.D
     return out.drop(columns=["c_oi0", "p_oi0"])
 
 
+def chg_oi_view(put_chg: float | None, call_chg: float | None) -> tuple[float | None, str | None, str]:
+    """Read the day's change in OI as (PCR used by the signal, display label, basis).
+
+    A ratio only makes sense when both sides added OI. When one side added and the
+    other unwound, the direction is clear even though the ratio is undefined:
+    put writing + call unwinding is bullish (treated as an infinitely high PCR),
+    call writing + put unwinding is bearish (treated as a PCR of zero). When both
+    sides unwound, or the data is missing, the signal falls back to volume PCR.
+    """
+    if put_chg is None or call_chg is None:
+        return None, None, "volume"
+    if put_chg > 0 and call_chg > 0:
+        ratio = _ratio(put_chg, call_chg)
+        return ratio, f"{ratio:.2f}", "ΔOI"
+    if put_chg > 0 >= call_chg:
+        return math.inf, "Puts added · calls cut", "ΔOI"
+    if call_chg > 0 >= put_chg:
+        return 0.0, "Calls added · puts cut", "ΔOI"
+    return None, "Both sides cut", "volume"
+
+
+def us_session_is_open(now: datetime) -> bool:
+    """Regular US session: weekdays 09:30–16:00 New York time (holidays not checked)."""
+    local = now.astimezone(MARKET_TZ) if now.tzinfo else now
+    return local.weekday() < 5 and time(9, 30) <= local.time() <= time(16, 0)
+
+
+def oi_is_reliable(chain: pd.DataFrame) -> bool:
+    """False when the feed reports less open interest than volume, e.g. Yahoo
+    before the US open or on expiry day, when OI is often blank or zero."""
+    oi = chain["c_oi"].sum() + chain["p_oi"].sum()
+    return bool(oi > 0 and oi >= chain["c_volume"].sum() + chain["p_volume"].sum())
+
+
 def signal(pcr: float | None, spot: float | None, vwap: float | None) -> str:
     """BUY when puts dominate (PCR >= 1.2) and price holds above VWAP; SELL when
     calls dominate (PCR <= 0.8) and price is below VWAP; else NEUTRAL."""
@@ -297,14 +331,13 @@ def summarize(chain: pd.DataFrame, spot: float, vwap: float | None) -> dict:
     }
     s["pcr_oi"] = _ratio(s["put_oi"], s["call_oi"])
     s["pcr_vol"] = _ratio(s["put_vol"], s["call_vol"])
-    s["pcr_chg_oi"] = (_ratio(s["put_chg_oi"], s["call_chg_oi"])
-                       if s["call_chg_oi"] is not None else None)
+    chg_pcr, s["chg_oi_label"], s["signal_basis"] = chg_oi_view(s["put_chg_oi"], s["call_chg_oi"])
+    s["pcr_chg_oi"] = chg_pcr if chg_pcr is not None and math.isfinite(chg_pcr) and chg_pcr > 0 else None
     s["max_call_oi_strike"] = (float(chain.loc[chain["c_oi"].idxmax(), "strike"])
                                if s["call_oi"] else None)
     s["max_put_oi_strike"] = (float(chain.loc[chain["p_oi"].idxmax(), "strike"])
                               if s["put_oi"] else None)
-    s["signal"] = signal(s["pcr_vol"] if s["pcr_chg_oi"] is None else s["pcr_chg_oi"],
-                         spot, vwap)
+    s["signal"] = signal(chg_pcr if chg_pcr is not None else s["pcr_vol"], spot, vwap)
     return s
 
 

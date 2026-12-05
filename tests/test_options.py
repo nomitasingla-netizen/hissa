@@ -57,7 +57,35 @@ class OptionChainTests(unittest.TestCase):
             out = opt.add_change_in_oi(CHAIN, base)
             self.assertTrue((out["c_chg_oi"] == 5).all() and (out["p_chg_oi"] == -10).all())
             s = opt.summarize(out, 100, 101)
-            self.assertEqual(s["pcr_chg_oi"], -2.0)
+            # Calls added, puts cut: no ratio, but a bearish read that drives the signal.
+            self.assertIsNone(s["pcr_chg_oi"])
+            self.assertEqual(s["chg_oi_label"], "Calls added · puts cut")
+            self.assertEqual((s["signal_basis"], s["signal"]), ("ΔOI", "SELL"))
+
+    def test_change_in_oi_direction_when_one_side_unwinds(self):
+        def chain(call_chg, put_chg):
+            return CHAIN.assign(c_chg_oi=call_chg / 5, p_chg_oi=put_chg / 5)
+
+        bullish = opt.summarize(chain(-2000, 3000), 100, 99)
+        self.assertEqual((bullish["chg_oi_label"], bullish["signal"]), ("Puts added · calls cut", "BUY"))
+        both_added = opt.summarize(chain(1000, 1500), 100, 99)
+        self.assertEqual((both_added["pcr_chg_oi"], both_added["signal"]), (1.5, "BUY"))
+        both_cut = opt.summarize(chain(-100, -300), 100, 99)
+        self.assertEqual((both_cut["chg_oi_label"], both_cut["signal_basis"]), ("Both sides cut", "volume"))
+        self.assertEqual(both_cut["signal"], "BUY")      # volume PCR 1.29 above VWAP
+
+    def test_us_session_hours(self):
+        et = opt.MARKET_TZ
+        self.assertTrue(opt.us_session_is_open(datetime(2026, 12, 4, 9, 30, tzinfo=et)))
+        self.assertFalse(opt.us_session_is_open(datetime(2026, 12, 4, 8, 0, tzinfo=et)))
+        self.assertFalse(opt.us_session_is_open(datetime(2026, 12, 4, 16, 5, tzinfo=et)))
+        self.assertFalse(opt.us_session_is_open(datetime(2026, 12, 5, 11, 0, tzinfo=et)))   # Saturday
+        self.assertTrue(opt.us_session_is_open(datetime(2026, 12, 4, 15, 0, tzinfo=opt.NSE_TZ).replace(hour=21)))   # 21:00 IST = 10:30 ET
+
+    def test_oi_reliability_guards_the_snapshot_baseline(self):
+        self.assertTrue(opt.oi_is_reliable(CHAIN))
+        self.assertFalse(opt.oi_is_reliable(CHAIN.assign(c_oi=0, p_oi=0)))
+        self.assertFalse(opt.oi_is_reliable(CHAIN.assign(c_oi=1, p_oi=1)))
 
     def test_signal_needs_vwap_confirmation(self):
         self.assertEqual(opt.signal(1.5, 100, 99), "BUY")
