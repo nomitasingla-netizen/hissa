@@ -814,10 +814,7 @@ def analyze_etf(daily: pd.DataFrame, benchmark_daily: pd.DataFrame, price: float
     if daily.empty or benchmark_daily.empty:
         return {}
     timeframe = timeframe_scores(daily, benchmark_daily)
-    composite = round(
-        0.20 * timeframe["yearly"] + 0.30 * timeframe["monthly"]
-        + 0.30 * timeframe["weekly"] + 0.20 * timeframe["daily"], 2,
-    )
+    composite = composite_score(timeframe)
     if composite >= 0.6:
         label = "Strong Bullish"
     elif composite >= 0.2:
@@ -841,6 +838,137 @@ def analyze_etf(daily: pd.DataFrame, benchmark_daily: pd.DataFrame, price: float
         "relative_strength": _relative_series(weekly["Close"],
                                                _weekly(benchmark_daily)["Close"]),
     }
+
+
+TREND_LOOKBACK = 10   # sessions searched for the latest trend flip
+TREND_SIDE_CUTOFF = 0.2
+
+
+def composite_score(scores: dict) -> float:
+    """Weighted Y/M/W/D composite used by analyze_etf."""
+    return round(0.20 * scores["yearly"] + 0.30 * scores["monthly"]
+                 + 0.30 * scores["weekly"] + 0.20 * scores["daily"], 2)
+
+
+def _trend_side(composite: float) -> str:
+    if composite >= TREND_SIDE_CUTOFF:
+        return "bull"
+    if composite <= -TREND_SIDE_CUTOFF:
+        return "bear"
+    return "neutral"
+
+
+TREND_CHANGE_RANK = {
+    "🟢 Bearish → Bullish": 0,
+    "🟢 Neutral → Bullish": 1,
+    "🔴 Bullish → Bearish": 2,
+    "🔴 Neutral → Bearish": 3,
+    "🟡 Bearish → Neutral": 4,
+    "🟡 Bullish → Neutral": 5,
+    "↗ Improving (no flip yet)": 6,
+    "↘ Weakening (no flip yet)": 7,
+}
+TREND_SWING = 0.4     # 1-week composite move that counts as improving/weakening
+
+
+def trend_change(daily: pd.DataFrame, benchmark_daily: pd.DataFrame,
+                 current_composite: float, sessions: int = TREND_LOOKBACK) -> dict:
+    """Find the most recent flip of the composite trend side in the last `sessions`.
+
+    The composite is recomputed as it stood 1..sessions trading days ago. A flip is
+    a change of side (bullish ≥ +0.2, bearish ≤ −0.2, neutral between); passing
+    through neutral still counts as Bearish → Bullish if the prior side was bearish.
+    """
+    history = [current_composite]
+    for offset in range(1, sessions + 1):
+        if len(daily) <= offset + 260 or len(benchmark_daily) <= offset:
+            break
+        scores = timeframe_scores(daily.iloc[:-offset], benchmark_daily.iloc[:-offset])
+        history.append(composite_score(scores))
+    side_now = _trend_side(current_composite)
+    week_ago = history[5] if len(history) > 5 else history[-1]
+    result = {"change": "", "sessions_ago": None, "composite_week_ago": week_ago,
+              "composite_delta": round(current_composite - week_ago, 2),
+              "composite_before": None,
+              "rank": len(TREND_CHANGE_RANK)}
+    flip_at = next((i for i in range(1, len(history))
+                    if _trend_side(history[i]) != side_now), None)
+    if flip_at is None:
+        if result["composite_delta"] >= TREND_SWING and side_now != "bull":
+            change = "↗ Improving (no flip yet)"
+        elif result["composite_delta"] <= -TREND_SWING and side_now != "bear":
+            change = "↘ Weakening (no flip yet)"
+        else:
+            return result
+        result.update(change=change, rank=TREND_CHANGE_RANK[change])
+        return result
+    # Side before the flip; skip a neutral pause to find a real bear↔bull reversal.
+    before = [_trend_side(value) for value in history[flip_at:]]
+    if side_now == "neutral":
+        prior = before[0]
+    else:
+        prior = next((side for side in before if side != "neutral"), "neutral")
+        if prior == side_now:      # bull → neutral → bull is only a neutral pause
+            prior = "neutral"
+    names = {"bull": "Bullish", "bear": "Bearish", "neutral": "Neutral"}
+    colour = {"bull": "🟢", "bear": "🔴", "neutral": "🟡"}[side_now]
+    change = f"{colour} {names[prior]} → {names[side_now]}"
+    result.update(change=change, sessions_ago=flip_at - 1,
+                  composite_before=history[flip_at],
+                  rank=TREND_CHANGE_RANK.get(change, len(TREND_CHANGE_RANK)))
+    return result
+
+
+CONFIRM_SESSIONS = 1   # backtest: a flip that holds one more close is the entry
+
+
+def benchmark_uptrend(benchmark_daily: pd.DataFrame) -> bool | None:
+    """Benchmark close above its 50-day average (None if too little history)."""
+    close = benchmark_daily["Close"].astype(float).dropna()
+    if len(close) < 50:
+        return None
+    return bool(close.iloc[-1] > close.tail(50).mean())
+
+
+def entry_status(change: str, sessions_ago: int | None,
+                 bench_up: bool | None = None, benchmark: str = "SPY") -> str:
+    """Turn a trend flip into an entry/exit instruction.
+
+    Rules follow a one-year backtest of every flip in the US/India universe:
+    - Bearish → Bullish: entering one close after the flip had the best average
+      10-session return; waiting longer gave up more than it saved. The edge was
+      small (54% wins, +0.6% avg vs +0.3% for any random day).
+    - US bullish flips while SPY was below its 50-DMA lost money; India's did not.
+    - Bearish flips only worked as exits when the benchmark was below its 50-DMA;
+      in a rising market they mostly reversed.
+    - Neutral → Bullish had no edge.
+    """
+    if change == "🟢 Bearish → Bullish":
+        if sessions_ago is None or sessions_ago < CONFIRM_SESSIONS:
+            status = "⏳ Flipped today — enter only if it is still bullish at the next close"
+        elif sessions_ago == CONFIRM_SESSIONS:
+            status = "✅ Confirmed — entry at today's close"
+        else:
+            status = (f"🕒 Late — confirmed {sessions_ago - CONFIRM_SESSIONS} sessions ago; "
+                      "buy only on a pullback to the Buy level")
+        if bench_up is False and benchmark == "SPY":
+            status = (f"⛔ Skip — {benchmark} is below its 50-DMA; US bullish flips "
+                      "lost money in that regime")
+        return status
+    if change == "🟢 Neutral → Bullish":
+        return "👀 Watch only — Neutral → Bullish had no edge in the backtest"
+    if change in ("🔴 Neutral → Bearish", "🔴 Bullish → Bearish"):
+        if bench_up is not False:
+            return (f"⚠️ Tighten stop — {benchmark} is in an uptrend; bearish flips "
+                    "mostly reversed then")
+        if sessions_ago is None or sessions_ago < CONFIRM_SESSIONS:
+            return "⚠️ Exit if still bearish at the next close"
+        return "🚪 Exit confirmed"
+    if change.startswith(("↗", "↘")):
+        return "👀 Early warning — no flip yet"
+    if change.startswith("🟡"):
+        return "Neutral — no trade"
+    return ""
 
 
 def rotation_action(row: dict) -> str:

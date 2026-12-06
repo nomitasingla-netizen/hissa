@@ -8,7 +8,7 @@ NSE supplies its own change in OI. Intraday history uses local snapshots.
 from __future__ import annotations
 
 import math
-from datetime import datetime, time
+from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -33,7 +33,7 @@ NSE_HEADERS = {
 }
 BULL_PCR, BEAR_PCR = 1.2, 0.8
 LOG_COLUMNS = ["time", "spot", "vwap", "call_oi", "put_oi", "call_chg_oi", "put_chg_oi",
-               "call_vol", "put_vol", "pcr_oi", "pcr_vol", "pcr_chg_oi", "signal"]
+               "call_vol", "put_vol", "pcr_oi", "pcr_vol", "pcr_chg_oi", "signal", "bias_score"]
 
 
 class NSEOptionsError(RuntimeError):
@@ -305,6 +305,36 @@ def oi_is_reliable(chain: pd.DataFrame) -> bool:
     return bool(oi > 0 and oi >= chain["c_volume"].sum() + chain["p_volume"].sum())
 
 
+def oi_wall(chain: pd.DataFrame, spot: float | None, side: str) -> float | None:
+    """Strike with the most open interest on the side of spot where it can act as a wall.
+
+    Resistance is the largest call OI at or above spot; support is the largest put
+    OI at or below spot. In-the-money OI (calls below spot, puts above) was opened
+    when price was elsewhere and is not a level price still has to get through.
+    Returns None when that side has no open interest.
+    """
+    if chain.empty or not spot:
+        return None
+    col = f"{side}_oi"
+    otm = chain[chain["strike"] >= spot] if side == "c" else chain[chain["strike"] <= spot]
+    if otm.empty or otm[col].sum() <= 0:
+        return None
+    return float(otm.loc[otm[col].idxmax(), "strike"])
+
+
+def pcr_bias(pcr: float | None) -> str:
+    """Options positioning on its own, without the VWAP condition: bullish when
+    puts dominate (PCR >= 1.2), bearish when calls dominate (PCR <= 0.8), else sideways.
+    Used when price is sitting on VWAP, where the VWAP side flips back and forth."""
+    if pcr is None:
+        return "sideways"
+    if pcr >= BULL_PCR:
+        return "bullish"
+    if pcr <= BEAR_PCR:
+        return "bearish"
+    return "sideways"
+
+
 def signal(pcr: float | None, spot: float | None, vwap: float | None) -> str:
     """BUY when puts dominate (PCR >= 1.2) and price holds above VWAP; SELL when
     calls dominate (PCR <= 0.8) and price is below VWAP; else NEUTRAL."""
@@ -333,11 +363,11 @@ def summarize(chain: pd.DataFrame, spot: float, vwap: float | None) -> dict:
     s["pcr_vol"] = _ratio(s["put_vol"], s["call_vol"])
     chg_pcr, s["chg_oi_label"], s["signal_basis"] = chg_oi_view(s["put_chg_oi"], s["call_chg_oi"])
     s["pcr_chg_oi"] = chg_pcr if chg_pcr is not None and math.isfinite(chg_pcr) and chg_pcr > 0 else None
-    s["max_call_oi_strike"] = (float(chain.loc[chain["c_oi"].idxmax(), "strike"])
-                               if s["call_oi"] else None)
-    s["max_put_oi_strike"] = (float(chain.loc[chain["p_oi"].idxmax(), "strike"])
-                              if s["put_oi"] else None)
-    s["signal"] = signal(chg_pcr if chg_pcr is not None else s["pcr_vol"], spot, vwap)
+    s["max_call_oi_strike"] = oi_wall(chain, spot, "c")
+    s["max_put_oi_strike"] = oi_wall(chain, spot, "p")
+    s["signal_pcr"] = chg_pcr if chg_pcr is not None else s["pcr_vol"]
+    s["signal"] = signal(s["signal_pcr"], spot, vwap)
+    s["bias"] = pcr_bias(s["signal_pcr"])
     return s
 
 
@@ -421,3 +451,262 @@ def append_log(ticker: str, expiry: str, summary: dict, when: datetime | None = 
 def load_log(ticker: str, expiry: str, root: Path = SNAPSHOT_DIR) -> pd.DataFrame:
     path = root / f"{_key(ticker, expiry)}_log.csv"
     return pd.read_csv(path) if path.exists() else pd.DataFrame(columns=LOG_COLUMNS)
+
+
+# ---------------------------------------------------------------- weekly range
+WALL_MULT = 2.0      # a wall needs at least 2x the median open interest on its side
+WALL_SHARE = 0.05    # ...and at least 5% of that side's largest strike
+WALL_MIN_GAP = 0.0025  # a wall must be more than 0.25% from spot, not the ATM strike
+PIN_MULT = 4.0       # both legs of a pin strike need at least 4x the median leg OI,
+PIN_BALANCE = 0.6    # call and put OI within 60% of each other,
+PIN_SHARE = 0.25     # and a combined OI of at least 25% of the busiest strike near spot
+WEEK_DAYS = 7
+NEAR_WINDOW = 0.10   # size tests against strikes within +/-10% of spot, so one huge
+                     # far-away hedge doesn't make every nearby strike look small
+
+
+def weekly_expiry(expiries, today: date, market: str = "US") -> tuple[str | None, bool]:
+    """The expiry that covers the coming week, and whether it is a weekly one.
+
+    Picks the latest expiry within the next 7 days (for US, preferring a Friday,
+    where most open interest sits). When there is none, as for NSE stocks with
+    monthly options only, falls back to the nearest expiry and returns False.
+    Today's expiry is skipped: it has no week left to cover.
+    """
+    today_s = today.isoformat()
+    upcoming = sorted(e for e in expiries if e > today_s)
+    if not upcoming:
+        return None, False
+    horizon = (today + timedelta(days=WEEK_DAYS)).isoformat()
+    within = [e for e in upcoming if e <= horizon]
+    if not within:
+        return upcoming[0], False
+    if market != "India":
+        fridays = [e for e in within if date.fromisoformat(e).weekday() == 4]
+        if fridays:
+            return fridays[-1], True
+    return within[-1], True
+
+
+def _near(chain: pd.DataFrame, spot: float | None) -> pd.DataFrame:
+    """Strikes within NEAR_WINDOW of spot (the whole chain when spot is unknown or none are)."""
+    if not spot:
+        return chain
+    near = chain[(chain["strike"] - spot).abs() <= NEAR_WINDOW * spot]
+    return near if not near.empty else chain
+
+
+def pin_strikes(chain: pd.DataFrame, spot: float | None = None) -> list[float]:
+    """Strikes with large, matched call and put OI: usually one combined position
+    (straddle, conversion) that pulls price near expiry rather than walls on one side."""
+    legs = pd.concat([chain["c_oi"], chain["p_oi"]])
+    legs = legs[legs > 0]
+    if chain.empty or legs.empty:
+        return []
+    floor = PIN_MULT * float(legs.median())
+    lo = chain[["c_oi", "p_oi"]].min(axis=1)
+    hi = chain[["c_oi", "p_oi"]].max(axis=1)
+    total = chain["c_oi"] + chain["p_oi"]
+    near = _near(chain, spot)
+    busiest = float((near["c_oi"] + near["p_oi"]).max())
+    hit = chain[(lo >= floor) & (lo >= PIN_BALANCE * hi) & (total >= PIN_SHARE * busiest)]
+    return [float(s) for s in hit["strike"]]
+
+
+def oi_walls(chain: pd.DataFrame, spot: float, side: str,
+             exclude=()) -> tuple[float | None, float | None]:
+    """(nearest significant wall, largest wall) on one side of spot.
+
+    Calls above spot are resistance, puts below are support. The nearest wall is
+    the first strike moving away from spot whose OI is at least WALL_MULT x the
+    median non-zero OI on that side and WALL_SHARE of its largest strike within
+    NEAR_WINDOW of spot; the largest wall is simply the biggest bar,
+    which on a wide chain is often a distant hedge rather than this week's level.
+    """
+    if chain.empty or not spot:
+        return None, None
+    col = f"{side}_oi"
+    otm = chain[chain["strike"] >= spot] if side == "c" else chain[chain["strike"] <= spot]
+    otm = otm[~otm["strike"].isin(list(exclude))
+              & ((otm["strike"] - spot).abs() > WALL_MIN_GAP * spot)]   # skip the ATM strike
+    nonzero = otm[col][otm[col] > 0]
+    if nonzero.empty:
+        return None, None
+    major = float(otm.loc[otm[col].idxmax(), "strike"])
+    ordered = otm.sort_values("strike", ascending=(side == "c"))
+    near = _near(otm, spot)[col]
+    floor = max(WALL_MULT * float(nonzero.median()),
+                WALL_SHARE * float(near.max() if near.max() > 0 else nonzero.max()))
+    strong = ordered[ordered[col] >= floor]
+    nearest = float(strong["strike"].iloc[0]) if not strong.empty else None
+    return nearest, major
+
+
+def expiry_close(expiry: str, market: str = "US") -> datetime:
+    day = date.fromisoformat(expiry)
+    if market == "India":
+        return datetime.combine(day, time(15, 30), NSE_TZ)
+    return datetime.combine(day, time(16, 0), MARKET_TZ)
+
+
+def expected_move(chain: pd.DataFrame, spot: float, expiry: str, now: datetime,
+                  market: str = "US") -> dict:
+    """Options-implied move to expiry.
+
+    * IV move: spot x ATM IV x sqrt(time to expiry), about one standard deviation,
+      so roughly a 68% chance of finishing inside it.
+    * Straddle: ATM call + put price, what the market charges for the move. It is
+      about 0.8 of the one-standard-deviation move.
+    The band uses the IV move, or the straddle scaled up by 1.25 when IV is missing.
+    """
+    seconds = (expiry_close(expiry, market) - now).total_seconds()
+    years = max(seconds, 6 * 3600) / (365 * 86400)
+    iv = atm_implied_volatility(chain, spot)
+    iv = iv if iv is not None and iv >= 1 else None
+    iv_move = spot * iv / 100 * math.sqrt(years) if iv else None
+    straddle = None
+    if not chain.empty:
+        row = chain.loc[(chain["strike"] - spot).abs().idxmin()]
+        c, p = row.get("c_last"), row.get("p_last")
+        if pd.notna(c) and pd.notna(p) and c > 0 and p > 0:
+            straddle = float(c + p)
+    band = iv_move if iv_move else (straddle * 1.25 if straddle else None)
+    return {"iv": iv, "iv_move": iv_move, "straddle": straddle, "band": band,
+            "basis": "IV" if iv_move else "straddle" if straddle else None,
+            "days": seconds / 86400}
+
+
+def weekly_range(chain: pd.DataFrame, spot: float, expiry: str, now: datetime,
+                 market: str = "US") -> dict:
+    """Support, resistance, pins and expected move for one expiry."""
+    pins = pin_strikes(chain, spot)
+    near_pins = [p for p in pins if abs(p - spot) / spot <= 0.15]
+    sup, sup_major = oi_walls(chain, spot, "p", exclude=pins)
+    res, res_major = oi_walls(chain, spot, "c", exclude=pins)
+    move = expected_move(chain, spot, expiry, now, market)
+    band = move["band"]
+    low, high = (spot - band, spot + band) if band else (None, None)
+
+    def row(level: str, strike: float | None, side: str, note: str) -> dict | None:
+        if strike is None:
+            return None
+        hit = chain[chain["strike"] == strike].iloc[0]
+        oi = int(hit["c_oi"] + hit["p_oi"]) if side == "both" else int(hit[f"{side}_oi"])
+        chg_cols = ["c_chg_oi", "p_chg_oi"] if side == "both" else [f"{side}_chg_oi"]
+        chg = (float(sum(hit[c] for c in chg_cols))
+               if all(c in hit and pd.notna(hit[c]) for c in chg_cols) else None)
+        inside = None if band is None else bool(low <= strike <= high)
+        return {"Level": level, "Strike": strike, "OI": oi, "Change in OI": chg,
+                "From spot %": (strike / spot - 1) * 100, "Inside expected move": inside,
+                "Note": note}
+
+    rows = [
+        row("Resistance", res, "c", "Nearest call wall above spot"),
+        row("Major resistance", res_major, "c", "Largest call OI above spot")
+        if res_major != res else None,
+        row("Support", sup, "p", "Nearest put wall below spot"),
+        row("Major support", sup_major, "p", "Largest put OI below spot")
+        if sup_major != sup else None,
+        *[row("Pin", p, "both", "Matched call and put OI — pulls price near expiry, "
+                                "not a wall") for p in near_pins],
+    ]
+    rows = [r for r in rows if r]
+    # Range to watch: a wall when the options market expects price to reach it this
+    # week, otherwise the edge of the expected move.
+    if band is None:
+        range_low, low_basis = sup, "put wall"
+        range_high, high_basis = res, "call wall"
+    else:
+        inside_low = sup is not None and sup >= low
+        inside_high = res is not None and res <= high
+        range_low, low_basis = (sup, "put wall") if inside_low else (low, "expected move")
+        range_high, high_basis = (res, "call wall") if inside_high else (high, "expected move")
+    position = ((spot - range_low) / (range_high - range_low) * 100
+                if range_low is not None and range_high is not None and range_high > range_low
+                else None)
+    return {"support": sup, "resistance": res, "support_major": sup_major,
+            "resistance_major": res_major, "pins": near_pins, "move": move,
+            "low": low, "high": high, "range_low": range_low, "range_high": range_high,
+            "low_basis": low_basis, "high_basis": high_basis,
+            "position_pct": position, "rows": rows}
+
+
+def strike_markers(chain: pd.DataFrame, spot: float) -> list[dict]:
+    """Strikes to highlight on an OI chart: pins, nearest walls and largest walls.
+
+    Each item is {"strike", "kind", "label"} with kind one of pin, resistance,
+    support, resistance_major, support_major. A strike that is both the nearest and
+    the largest wall on its side gets one marker.
+    """
+    pins = pin_strikes(chain, spot)
+    out = [{"strike": p, "kind": "pin", "label": "PIN"} for p in pins]
+    for side, name, short in (("c", "resistance", "R"), ("p", "support", "S")):
+        nearest, major = oi_walls(chain, spot, side, exclude=pins)
+        if nearest is not None:
+            out.append({"strike": nearest, "kind": name,
+                        "label": f"{short} · largest" if nearest == major else short})
+        if major is not None and major != nearest:
+            out.append({"strike": major, "kind": f"{name}_major", "label": f"{short} largest"})
+    return out
+
+
+# ---------------------------------------------------------------- options bias
+BIAS_WEIGHTS = {"pcr_oi": 0.35, "pcr_vol": 0.25, "pcr_chg_oi": 0.25, "vwap": 0.15}
+BIAS_CUTOFF = 25     # score at or beyond +/-25 reads as bullish / bearish
+PCR_SPAN = 0.4       # PCR 1.4 or more scores +1, 0.6 or less scores -1
+
+
+def _pcr_score(pcr: float | None) -> float | None:
+    if pcr is None:
+        return None
+    if math.isinf(pcr):
+        return 1.0
+    return max(-1.0, min(1.0, (pcr - 1.0) / PCR_SPAN))
+
+
+def options_bias(chain: pd.DataFrame, spot: float, band: float | None = None,
+                 vwap: float | None = None) -> dict:
+    """Combine PCR readings near spot into one bullish/bearish score (-100..+100).
+
+    Only strikes within the expected move (at least +/-2%, +/-5% when the move is
+    unknown) are used, so distant tail hedges don't swamp the reading. Following
+    the tab's signal, a put-heavy PCR reads bullish (put writers defending below)
+    and a call-heavy one bearish. Components and weights:
+
+    * PCR by OI (35%): where positions sit.
+    * PCR by volume (25%): today's flow.
+    * PCR by change in OI (25%): positions added today; one side adding while the
+      other cuts counts fully for that side.
+    * Price vs VWAP (15%): whether price action agrees.
+
+    Missing components are dropped and the rest re-weighted. This is a reading
+    of options positioning, not a validated forecast.
+    """
+    width = max(band if band else 0.05 * spot, 0.02 * spot)
+    near = chain[(chain["strike"] - spot).abs() <= width]
+    pcr_oi = _ratio(near["p_oi"].sum(), near["c_oi"].sum())
+    pcr_vol = _ratio(near["p_volume"].sum(), near["c_volume"].sum())
+    chg = None
+    if {"c_chg_oi", "p_chg_oi"}.issubset(near.columns) and near["c_chg_oi"].notna().any():
+        chg, _, _ = chg_oi_view(float(near["p_chg_oi"].sum()), float(near["c_chg_oi"].sum()))
+    scores = {
+        "pcr_oi": _pcr_score(pcr_oi),
+        "pcr_vol": _pcr_score(pcr_vol),
+        "pcr_chg_oi": _pcr_score(chg),
+        "vwap": None if not vwap else (1.0 if spot >= vwap else -1.0),
+    }
+    used = {k: v for k, v in scores.items() if v is not None}
+    if not used:
+        return {"score": None, "label": "No data", "agree": 0, "used": 0, "scores": scores,
+                "pcr_oi": pcr_oi, "pcr_vol": pcr_vol, "pcr_chg_oi": chg, "width": width}
+    weight = sum(BIAS_WEIGHTS[k] for k in used)
+    score = round(100 * sum(BIAS_WEIGHTS[k] * v for k, v in used.items()) / weight)
+    label = ("Bullish" if score >= BIAS_CUTOFF else "Bearish" if score <= -BIAS_CUTOFF
+             else "Sideways")
+    if label == "Sideways":
+        agree = sum(1 for v in used.values() if abs(v) < 0.5)
+    else:
+        agree = sum(1 for v in used.values() if v * score > 0)
+    return {"score": score, "label": label, "agree": agree, "used": len(used),
+            "scores": scores, "pcr_oi": pcr_oi, "pcr_vol": pcr_vol, "pcr_chg_oi": chg,
+            "width": width}

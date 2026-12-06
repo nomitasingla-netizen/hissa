@@ -40,6 +40,17 @@ class OptionChainTests(unittest.TestCase):
         self.assertEqual((s["max_call_oi_strike"], s["max_put_oi_strike"]), (105, 95))
         self.assertEqual(s["signal"], "BUY")
 
+    def test_oi_walls_ignore_in_the_money_strikes(self):
+        # Chart 1 shape: the biggest call OI sits below spot and the biggest put OI above it.
+        strikes = [427.5, 432.5, 440, 442.5, 447.5]
+        chain = opt.merge_chain(_side(strikes, [700, 5, 110, 20, 120], [1] * 5),
+                                _side(strikes, [55, 75, 25, 530, 215], [1] * 5))
+        s = opt.summarize(chain, 440, None)
+        self.assertEqual((s["max_call_oi_strike"], s["max_put_oi_strike"]), (447.5, 432.5))
+        no_otm_calls = chain.assign(c_oi=[700, 5, 0, 0, 0])
+        self.assertIsNone(opt.oi_wall(no_otm_calls, 441, "c"))
+        self.assertIsNone(opt.oi_wall(chain, None, "p"))
+
     def test_pcr_zero_numerator_and_missing_denominator(self):
         no_put_volume = CHAIN.assign(p_volume=0)
         self.assertEqual(opt.summarize(no_put_volume, 100, 99)["pcr_vol"], 0.0)
@@ -86,6 +97,96 @@ class OptionChainTests(unittest.TestCase):
         self.assertTrue(opt.oi_is_reliable(CHAIN))
         self.assertFalse(opt.oi_is_reliable(CHAIN.assign(c_oi=0, p_oi=0)))
         self.assertFalse(opt.oi_is_reliable(CHAIN.assign(c_oi=1, p_oi=1)))
+
+    def test_pcr_bias_colours_the_browser_tab(self):
+        self.assertEqual([opt.pcr_bias(p) for p in (1.2, float("inf"), 0.8, 0.0, 1.0, None)],
+                         ["bullish", "bullish", "bearish", "bearish", "sideways", "sideways"])
+        s = opt.summarize(CHAIN, 100, 99)
+        self.assertEqual((s["signal_pcr"], s["bias"]), (s["pcr_vol"], "bullish"))
+
+    def _wide_chain(self):
+        # Shaped like a real 70-strike chain: thin OI near spot, a matched call/put
+        # block at 450, distant tail hedges at 370 and covered calls at 485.
+        strikes = [float(x) for x in range(360, 505, 5)]
+        c = {k: (5 if k < 440 else 10) for k in strikes}
+        p = {k: (5 if k > 450 else 30) for k in strikes}
+        p.update({370: 4650, 380: 770, 425: 310, 435: 290, 440: 190, 450: 2418})
+        c.update({440: 260, 450: 2350, 470: 330, 485: 2500})
+        return pd.DataFrame({"strike": strikes, "c_oi": [c[k] for k in strikes],
+                             "p_oi": [p[k] for k in strikes], "c_volume": 0, "p_volume": 0,
+                             "c_iv": 0.30, "p_iv": 0.30, "c_last": 4.0, "p_last": 4.2})
+
+    def test_weekly_expiry_prefers_friday_within_a_week(self):
+        exp = ["2026-12-04", "2026-12-07", "2026-12-09", "2026-12-11", "2026-12-14", "2026-12-18"]
+        self.assertEqual(opt.weekly_expiry(exp, datetime(2026, 12, 5).date()), ("2026-12-11", True))
+        self.assertEqual(opt.weekly_expiry(exp, datetime(2026, 12, 11).date()), ("2026-12-18", True))
+        self.assertEqual(opt.weekly_expiry(["2026-12-29", "2027-01-26"], datetime(2026, 12, 5).date(),
+                                           "India"), ("2026-12-29", False))
+        self.assertEqual(opt.weekly_expiry(["2026-12-01"], datetime(2026, 12, 5).date()), (None, False))
+
+    def test_walls_skip_pins_atm_and_tiny_strikes(self):
+        ch = self._wide_chain()
+        self.assertEqual(opt.pin_strikes(ch), [450.0])
+        self.assertEqual(opt.oi_walls(ch, 440.3, "c", exclude=[450.0]), (470.0, 485.0))
+        self.assertEqual(opt.oi_walls(ch, 440.3, "p", exclude=[450.0]), (435.0, 370.0))
+        self.assertEqual(opt.oi_walls(ch.assign(c_oi=0), 440.3, "c"), (None, None))
+
+    def test_far_hedge_does_not_hide_nearby_pin_or_walls(self):
+        # A put block 20% below spot, far bigger than anything near it (as on the live chain).
+        ch = self._wide_chain()
+        ch = pd.concat([ch, pd.DataFrame({"strike": [350.0], "c_oi": [0], "p_oi": [29000],
+                                          "c_volume": 0, "p_volume": 0, "c_iv": 0.3, "p_iv": 0.3,
+                                          "c_last": 0.1, "p_last": 0.1})]).sort_values("strike")
+        ch = ch.reset_index(drop=True)
+        self.assertEqual(opt.pin_strikes(ch, 440.3), [450.0])
+        markers = {m["kind"]: (m["strike"], m["label"]) for m in opt.strike_markers(ch, 440.3)}
+        self.assertEqual(markers["pin"], (450.0, "PIN"))
+        self.assertEqual(markers["support"], (435.0, "S"))
+        self.assertEqual(markers["support_major"], (350.0, "S largest"))
+        self.assertEqual(markers["resistance"], (470.0, "R"))
+        self.assertEqual(markers["resistance_major"], (485.0, "R largest"))
+
+    def test_weekly_range_uses_walls_inside_the_expected_move(self):
+        now = datetime(2026, 12, 7, 10, 0, tzinfo=opt.MARKET_TZ)
+        wr = opt.weekly_range(self._wide_chain(), 440.3, "2026-12-11", now)
+        mv = wr["move"]
+        self.assertEqual(mv["basis"], "IV")
+        self.assertAlmostEqual(mv["band"], 440.3 * 0.30 * ((4 * 86400 + 6 * 3600) / (365 * 86400)) ** 0.5)
+        self.assertEqual(mv["straddle"], 8.2)
+        self.assertEqual((wr["range_low"], wr["low_basis"]), (435.0, "put wall"))
+        self.assertEqual(wr["high_basis"], "expected move")       # 470 lies beyond the move
+        self.assertAlmostEqual(wr["range_high"], 440.3 + mv["band"])
+        self.assertEqual(wr["pins"], [450.0])
+        levels = {r["Level"]: r for r in wr["rows"]}
+        self.assertEqual(levels["Major support"]["Strike"], 370.0)
+        self.assertFalse(levels["Major support"]["Inside expected move"])
+        self.assertEqual(levels["Pin"]["OI"], 2350 + 2418)
+
+    def test_expected_move_falls_back_to_straddle(self):
+        ch = self._wide_chain().assign(c_iv=float("nan"), p_iv=float("nan"))
+        mv = opt.expected_move(ch, 440.3, "2026-12-11", datetime(2026, 12, 7, 10, tzinfo=opt.MARKET_TZ))
+        self.assertEqual((mv["basis"], mv["band"]), ("straddle", 8.2 * 1.25))
+
+    def test_options_bias_combines_pcr_readings_near_spot(self):
+        def chain(c_oi, p_oi, c_vol, p_vol):
+            strikes = [430.0, 435.0, 440.0, 445.0, 450.0, 300.0]
+            return pd.DataFrame({"strike": strikes, "c_oi": c_oi + [0], "p_oi": p_oi + [99999],
+                                 "c_volume": c_vol + [0], "p_volume": p_vol + [99999]})
+        # Put-heavy near spot, price above VWAP; the huge far hedge at 300 is ignored.
+        bull = opt.options_bias(chain([100] * 5, [150] * 5, [100] * 5, [130] * 5), 440, 12, 438)
+        self.assertEqual((bull["pcr_oi"], bull["pcr_vol"]), (1.5, 1.3))
+        expected = round(100 * (0.35 * 1 + 0.25 * 0.75 + 0.15 * 1) / 0.75)
+        self.assertEqual((bull["score"], bull["label"], bull["agree"], bull["used"]),
+                         (expected, "Bullish", 3, 3))
+        bear = opt.options_bias(chain([200] * 5, [100] * 5, [200] * 5, [90] * 5), 440, 12, 442)
+        self.assertEqual((bear["score"], bear["label"]), (-100, "Bearish"))
+        flat = opt.options_bias(chain([100] * 5, [100] * 5, [100] * 5, [105] * 5), 440, 12, None)
+        self.assertEqual(flat["label"], "Sideways")
+        # Change in OI: puts added while calls cut counts fully bullish.
+        with_chg = chain([100] * 5, [100] * 5, [100] * 5, [100] * 5).assign(
+            c_chg_oi=-10.0, p_chg_oi=20.0)
+        self.assertEqual(opt.options_bias(with_chg, 440, 12)["scores"]["pcr_chg_oi"], 1.0)
+        self.assertIsNone(opt.options_bias(chain([0] * 5, [0] * 5, [0] * 5, [0] * 5), 440, 12)["score"])
 
     def test_signal_needs_vwap_confirmation(self):
         self.assertEqual(opt.signal(1.5, 100, 99), "BUY")
@@ -193,7 +294,9 @@ class OptionChainTests(unittest.TestCase):
             metrics = {metric.label: metric.value for metric in tab.metric}
             self.assertEqual(metrics["PCR (Volume)"], "1.29")
             self.assertEqual(metrics["Option signal"], "—")
-            self.assertIn(-7, tab.dataframe[0].value["Change in OI"].tolist())
+            chain_tables = [d.value for d in tab.dataframe if "Last" in getattr(d.value, "columns", [])]
+            self.assertIn(-7, chain_tables[0]["Change in OI"].tolist())
+            self.assertTrue(any("Weekly range" in text.value for text in tab.markdown))
             self.assertTrue(any("04-Dec-2026 10:00:00 IST" in text.value for text in tab.markdown))
 
             at.radio(key="opt_market").set_value("India (NSE)")

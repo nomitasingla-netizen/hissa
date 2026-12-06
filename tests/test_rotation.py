@@ -58,5 +58,67 @@ class RotationHistoryTests(unittest.TestCase):
             pd.testing.assert_frame_equal(histories[symbol], frame)
 
 
+class TrendChangeTests(unittest.TestCase):
+    def _run(self, past_composites, now):
+        index = pd.bdate_range("2021-01-01", periods=400)
+        daily = pd.DataFrame({"Close": 100.0}, index=index)
+        n = len(daily)
+
+        def fake_scores(frame, _bench):
+            value = past_composites[n - len(frame) - 1]
+            # composite_score(all equal x) == x
+            return {"yearly": value, "monthly": value, "weekly": value, "daily": value}
+
+        with patch.object(rotation, "timeframe_scores", side_effect=fake_scores):
+            return rotation.trend_change(daily, daily, now, sessions=len(past_composites))
+
+    def test_bearish_to_bullish_through_neutral(self):
+        out = self._run([0.1, 0.0, -0.4, -0.6, -0.6, -0.6], 0.5)
+        self.assertEqual(out["change"], "🟢 Bearish → Bullish")
+        self.assertEqual(out["sessions_ago"], 0)
+        self.assertEqual(out["composite_week_ago"], -0.6)
+
+    def test_bullish_to_bearish_two_sessions_ago(self):
+        out = self._run([-0.3, -0.3, 0.4, 0.6, 0.6], -0.5)
+        self.assertEqual(out["change"], "🔴 Bullish → Bearish")
+        self.assertEqual(out["sessions_ago"], 2)
+
+    def test_steady_and_neutral_pause(self):
+        self.assertEqual(self._run([0.5, 0.6, 0.7], 0.6)["change"], "")
+        self.assertEqual(self._run([0.0, 0.5], 0.5)["change"], "🟢 Neutral → Bullish")
+        out = self._run([0.5, 0.5], 0.0)
+        self.assertEqual(out["change"], "🟡 Bullish → Neutral")
+        self.assertEqual(self._run([-1.0] * 6, -0.3)["change"], "↗ Improving (no flip yet)")
+        self.assertEqual(self._run([1.0] * 6, 0.4)["change"], "↘ Weakening (no flip yet)")
+        self.assertLess(self._run([-0.5], 0.5)["rank"], self._run([0.5], -0.5)["rank"])
+
+
+class EntryStatusTests(unittest.TestCase):
+    def test_bullish_reversal_confirms_after_one_session(self):
+        change = "🟢 Bearish → Bullish"
+        self.assertTrue(rotation.entry_status(change, 0).startswith("⏳"))
+        self.assertTrue(rotation.entry_status(change, 1).startswith("✅"))
+        self.assertTrue(rotation.entry_status(change, 4).startswith("🕒"))
+        self.assertTrue(rotation.entry_status(change, 1, False, "SPY").startswith("⛔"))
+        self.assertTrue(rotation.entry_status(change, 1, False, "NIFTYBEES").startswith("✅"))
+        self.assertTrue(rotation.entry_status(change, 1, True, "SPY").startswith("✅"))
+
+    def test_other_changes(self):
+        self.assertTrue(rotation.entry_status("🟢 Neutral → Bullish", 1).startswith("👀"))
+        bear = "🔴 Bullish → Bearish"
+        self.assertIn("Tighten stop", rotation.entry_status(bear, 2, True))
+        self.assertTrue(rotation.entry_status(bear, 0, False).startswith("⚠️ Exit if"))
+        self.assertTrue(rotation.entry_status(bear, 2, False).startswith("🚪"))
+        self.assertTrue(rotation.entry_status("🔴 Neutral → Bearish", 1, False).startswith("🚪"))
+        self.assertEqual(rotation.entry_status("", None), "")
+
+    def test_benchmark_uptrend(self):
+        idx = pd.bdate_range("2026-01-01", periods=60)
+        rising = pd.DataFrame({"Close": range(60)}, index=idx)
+        self.assertTrue(rotation.benchmark_uptrend(rising))
+        self.assertFalse(rotation.benchmark_uptrend(rising.iloc[::-1].set_axis(idx)))
+        self.assertIsNone(rotation.benchmark_uptrend(rising.tail(10)))
+
+
 if __name__ == "__main__":
     unittest.main()

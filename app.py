@@ -2479,6 +2479,337 @@ def _vwap_alert(prox: dict, spot: float, vwap: float, pcr_signal: str, beep: boo
             </script>""",
             height=0)
 
+_TAB_BLINK_JS = r"""
+window.__vwapTab = (function () {
+  var timer = null, orig = null, phase = false;
+  function iconLink() {
+    var l = document.querySelector("link[rel~='icon']");
+    if (!l) { l = document.createElement("link"); l.rel = "icon"; document.head.appendChild(l); }
+    return l;
+  }
+  function dot(color, filled) {
+    return "data:image/svg+xml," + encodeURIComponent(
+      "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><circle cx='8' cy='8' r='6' fill='"
+      + (filled ? color : "none") + "' stroke='" + color + "' stroke-width='2.5'/></svg>");
+  }
+  function stop() {
+    if (timer) { clearInterval(timer); timer = null; }
+    if (orig) { document.title = orig.title; iconLink().href = orig.href; orig = null; }
+  }
+  function start(color, emoji, label) {
+    if (timer) { clearInterval(timer); }
+    if (!orig) { orig = { title: document.title, href: iconLink().href }; }
+    function tick() {
+      phase = !phase;
+      // Both phases carry the colour and the label, so the state stays readable even
+      // when the browser slows timers in a background tab.
+      document.title = (phase ? emoji : "⚪") + " " + label;
+      iconLink().href = dot(color, phase);
+    }
+    tick();
+    timer = setInterval(tick, 700);
+  }
+  return { start: start, stop: stop };
+})();
+"""
+_TAB_BIAS = {"bullish": ("#2e9e4f", "🟢", "Bullish"), "bearish": ("#d9412b", "🔴", "Bearish"),
+             "sideways": ("#e0a800", "🟡", "Sideways")}
+
+
+def _browser_tab_alert(state: dict | None) -> None:
+    """Blink the browser tab's title and icon while price is at VWAP.
+
+    Colour follows the options bias: red bearish, green bullish, yellow sideways.
+    ``None`` stops the blinking and restores the normal title and icon. The blinker
+    runs in the main page (not the component iframe), so it keeps going between
+    reruns and while the tab is in the background.
+    """
+    import json
+    import time
+    import streamlit.components.v1 as components
+    if state:
+        color, emoji, word = _TAB_BIAS.get(state["bias"], _TAB_BIAS["sideways"])
+        pcr = state.get("pcr")
+        pcr_text = "" if pcr is None else (" PCR ∞" if pcr == float("inf") else f" PCR {pcr:.2f}")
+        label = f"{state['ticker']} at VWAP {state['vwap']:,.2f} · {word}{pcr_text}"
+        call = f"w.__vwapTab.start({json.dumps(color)}, {json.dumps(emoji)}, {json.dumps(label)});"
+    else:
+        call = "w.__vwapTab.stop();"
+    components.html(
+        f"""<script>/*{time.time()}*/
+        try {{
+          var w = window.parent;
+          if (!w.__vwapTab) {{
+            var s = w.document.createElement("script");
+            s.textContent = {json.dumps(_TAB_BLINK_JS)};
+            w.document.head.appendChild(s);
+          }}
+          {call}
+        }} catch (e) {{}}
+        </script>""",
+        height=0)
+
+def _render_weekly_range(ticker: str, expiries: tuple, market: str, log_it: bool) -> None:
+    """Weekly range from the expiry covering the next week: nearest OI walls,
+    pin strikes and the options-implied expected move."""
+    import altair as alt
+    now = optmod.now_market(market)
+    default, is_weekly = optmod.weekly_expiry(expiries, now.date(), market)
+    st.markdown("#### 📏 Weekly range (from options)")
+    if default is None:
+        st.info("No upcoming expiry to build a weekly range from.")
+        return
+    head = st.columns([1, 3])
+    upcoming = [e for e in expiries if e > f"{now:%Y-%m-%d}"]
+    expiry = head[0].selectbox("Range expiry", upcoming, index=upcoming.index(default),
+                               key=f"wr_exp_{market}_{ticker}",
+                               help="Defaults to the last expiry within the next 7 days "
+                                    "(a Friday for US where there is one).")
+    today_open = (now.weekday() < 5
+                  and now < optmod.expiry_close(f"{now:%Y-%m-%d}", market))
+    first = now.date() if today_open else now.date() + pd.Timedelta(days=1)
+    sessions = len(pd.bdate_range(first, expiry))
+    if expiry == default and not is_weekly:
+        head[1].warning(f"No weekly expiry for {ticker} — using **{expiry}**. Its open "
+                        "interest covers positions to that date, not just this week.")
+    else:
+        head[1].caption(f"Expiry **{expiry}** · **{sessions}** trading session"
+                        f"{'s' if sessions != 1 else ''} left"
+                        + (", including today" if today_open else "") + " (holidays not counted).")
+    try:
+        chain, spot, _ = cached_option_chain(ticker, expiry, market)
+    except Exception as exc:
+        st.warning(f"Couldn't load the {expiry} chain: {exc}")
+        return
+    if not spot:
+        try:
+            spot = cached_underlying_vwap(ticker, market)[1]
+        except Exception:
+            spot = None
+    if chain.empty or not spot:
+        st.warning("Option chain or underlying price unavailable for the weekly range.")
+        return
+    snap = optmod.nse_symbol(ticker) + ".NS" if market == "India" else ticker
+    if market == "US":
+        baseline, _ = optmod.load_baseline(snap, expiry, now)
+        if log_it and optmod.oi_is_reliable(chain):
+            optmod.save_strike_snapshot(snap, expiry, chain, now)
+        chain = optmod.add_change_in_oi(chain, baseline)
+        if not optmod.oi_is_reliable(chain):
+            st.warning("Yahoo is reporting little or no open interest for this expiry right now, "
+                       "so the walls below are unreliable until it refreshes.")
+    wr = optmod.weekly_range(chain, float(spot), expiry, now, market)
+    _range_view(wr, float(spot), "this week", key="weekly")
+
+
+def _range_view(wr: dict, spot: float, period: str, key: str) -> None:
+    """Metrics, range chart and level table for one expiry's options range."""
+    import altair as alt
+    mv = wr["move"]
+
+    def lvl(v):
+        return f"{v:,.2f}" if v is not None else "—"
+
+    def pct(v):
+        return f"{(v / spot - 1) * 100:+.1f}%" if v is not None else None
+
+    m = st.columns(5)
+    m[0].metric("Range low", lvl(wr["range_low"]), pct(wr["range_low"]), delta_color="off",
+                help=f"From the {wr['low_basis']}: the nearest put wall when it lies inside the "
+                     "expected move, otherwise the bottom of the expected move.")
+    m[1].metric("Spot", lvl(spot),
+                f"{wr['position_pct']:.0f}% up the range" if wr["position_pct"] is not None else None,
+                delta_color="off")
+    m[2].metric("Range high", lvl(wr["range_high"]), pct(wr["range_high"]), delta_color="off",
+                help=f"From the {wr['high_basis']}: the nearest call wall when it lies inside the "
+                     "expected move, otherwise the top of the expected move.")
+    m[3].metric("Expected move", f"±{mv['band']:,.2f}" if mv["band"] else "—",
+                f"±{mv['band'] / spot * 100:.1f}%" if mv["band"] else None, delta_color="off",
+                help="About one standard deviation to expiry (roughly a 68% chance of finishing "
+                     "inside). "
+                     + (f"From ATM IV {mv['iv']:.1f}%." if mv["basis"] == "IV" else
+                        "From the ATM straddle (IV unavailable)." if mv["basis"] else "")
+                     + (f" ATM straddle costs {mv['straddle']:,.2f}." if mv["straddle"] else ""))
+    m[4].metric("Pin", ", ".join(f"{x:,.2f}" for x in wr["pins"]) or "None",
+                help="Strike with large, matched call and put OI — usually one combined position. "
+                     "It tends to pull price toward it in the last sessions before expiry, and "
+                     "only matters once price is within about 1% of it.")
+
+    pts = [("Range low", wr["range_low"], "#7a1f2b"), ("Range high", wr["range_high"], "#2e9e4f"),
+           ("Spot", float(spot), "#1f5fbf")]
+    pts += [(f"Pin {x:,.2f}", x, "#e0a800") for x in wr["pins"]]
+    pts = [(n, v, c) for n, v, c in pts if v is not None]
+    xs = [v for _, v, _ in pts] + [x for x in (wr["low"], wr["high"]) if x is not None]
+    pad = (max(xs) - min(xs)) * 0.08 or spot * 0.01
+    scale = alt.Scale(domain=[min(xs) - pad, max(xs) + pad], zero=False)
+    marks = pd.DataFrame(pts, columns=["Level", "Price", "Colour"]).sort_values("Price")
+    # Alternate labels above and below the line so close levels don't overlap.
+    marks["dy"] = [-16 if i % 2 == 0 else 18 for i in range(len(marks))]
+    layers = []
+    if wr["low"] is not None:
+        layers.append(alt.Chart(pd.DataFrame({"a": [wr["low"]], "b": [wr["high"]]})).mark_rect(
+            opacity=0.15, color="#1f5fbf", height=34).encode(
+            x=alt.X("a:Q", scale=scale, title=None), x2="b:Q"))
+    if wr["range_low"] is not None and wr["range_high"] is not None:
+        layers.append(alt.Chart(pd.DataFrame({"a": [wr["range_low"]], "b": [wr["range_high"]]}))
+                      .mark_rule(strokeWidth=4, color="gray").encode(
+            x=alt.X("a:Q", scale=scale, title=None), x2="b:Q"))
+    base = alt.Chart(marks).encode(x=alt.X("Price:Q", scale=scale, title=None),
+                                   color=alt.Color("Colour:N", scale=None),
+                                   tooltip=["Level", alt.Tooltip("Price:Q", format=",.2f")])
+    layers.append(base.mark_point(filled=True, size=160, shape="diamond"))
+    for dy in (-16, 18):
+        layers.append(base.transform_filter(f"datum.dy == {dy}")
+                      .mark_text(dy=dy, fontSize=12, fontWeight="bold")
+                      .encode(text=alt.Text("Price:Q", format=",.2f")))
+    st.altair_chart(alt.layer(*layers).properties(height=90), use_container_width=True)
+    st.caption("Shaded band: expected move to expiry · grey bar: range to watch · "
+               "diamonds: range low (maroon), spot (blue), range high (green), pins (amber).")
+
+    if wr["rows"]:
+        tbl = pd.DataFrame(wr["rows"])
+        tbl["Change in OI"] = pd.to_numeric(tbl["Change in OI"], errors="coerce")
+        tbl["Inside expected move"] = tbl["Inside expected move"].map(
+            {True: "Yes", False: f"No — less likely tested {period}", None: "—"})
+        st.dataframe(tbl, hide_index=True, use_container_width=True,
+                     height=45 + 36 * len(tbl), key=f"range_tbl_{key}", column_config={
+            "Strike": st.column_config.NumberColumn(format="%.2f"),
+            "OI": st.column_config.NumberColumn(format="%d"),
+            "Change in OI": st.column_config.NumberColumn(
+                format="%+d", help="Growing OI strengthens a wall; shrinking OI weakens it. "
+                                   "For US tickers this is blank until a snapshot of this "
+                                   "expiry from an earlier session exists."),
+            "From spot %": st.column_config.NumberColumn(format="%+.1f%%"),
+        })
+    st.caption("Walls show where option positions are concentrated, not prices the market must "
+               "respect: price breaks through them regularly, and they shift as positions roll. "
+               "A nearest wall needs at least 2× the typical strike's OI and 5% of the largest. "
+               "Educational info, not investment advice.")
+
+
+def _bias_gauge(bias: dict) -> None:
+    """Horizontal -100..+100 gauge: red bearish, amber sideways, green bullish."""
+    import altair as alt
+    cut = optmod.BIAS_CUTOFF
+    zones = pd.DataFrame({"a": [-100, -cut, cut], "b": [-cut, cut, 100],
+                          "c": ["#d9412b", "#e0a800", "#2e9e4f"],
+                          "t": ["Bearish", "Sideways", "Bullish"], "m": [-62, 0, 62]})
+    x = alt.X("a:Q", scale=alt.Scale(domain=[-100, 100]), title=None,
+              axis=alt.Axis(values=[-100, -50, -cut, 0, cut, 50, 100]))
+    layers = [
+        alt.Chart(zones).mark_rect(opacity=0.28, height=30).encode(
+            x=x, x2="b:Q", color=alt.Color("c:N", scale=None)),
+        alt.Chart(zones).mark_text(fontSize=11, opacity=0.8).encode(
+            x=alt.X("m:Q", scale=alt.Scale(domain=[-100, 100])), text="t:N",
+            color=alt.Color("c:N", scale=None)),
+    ]
+    if bias["score"] is not None:
+        colour = {"Bullish": "#2e9e4f", "Bearish": "#d9412b"}.get(bias["label"], "#e0a800")
+        pt = pd.DataFrame({"s": [bias["score"]], "txt": [f"{bias['label']} {bias['score']:+d}"],
+                           "c": [colour]})
+        sx = alt.X("s:Q", scale=alt.Scale(domain=[-100, 100]))
+        layers += [
+            alt.Chart(pt).mark_rule(strokeWidth=4).encode(x=sx, color=alt.Color("c:N", scale=None)),
+            alt.Chart(pt).mark_point(shape="triangle-down", filled=True, size=260, yOffset=-22)
+            .encode(x=sx, color=alt.Color("c:N", scale=None)),
+            alt.Chart(pt).mark_text(fontSize=14, fontWeight="bold", dy=-38).encode(
+                x=sx, text="txt:N", color=alt.Color("c:N", scale=None)),
+        ]
+    st.altair_chart(alt.layer(*layers).properties(height=95), use_container_width=True)
+
+
+
+def _render_bias(bias: dict, spot: float) -> None:
+    sc = bias["scores"]
+    if bias["score"] is None:
+        st.info("Not enough option data near spot to read a bias for this expiry.")
+        return
+    _bias_gauge(bias)
+
+    def part(col, title, value, key, help_text):
+        v = sc.get(key)
+        word = ("—" if v is None else "bullish" if v >= 0.25 else "bearish" if v <= -0.25
+                else "neutral")
+        col.metric(title, value, None if v is None else f"{word} ({v:+.2f})",
+                   delta_color="normal" if v is None or abs(v) >= 0.25 else "off",
+                   help=help_text)
+
+    def fmt(x):
+        return "—" if x is None else "∞" if x == float("inf") else f"{x:.2f}"
+
+    c = st.columns(5)
+    c[0].metric("Bias", f"{bias['label']} {bias['score']:+d}",
+                f"{bias['agree']} of {bias['used']} readings agree", delta_color="off",
+                help=f"Weighted score from −100 to +100: PCR by OI 35%, PCR by volume 25%, "
+                     f"PCR by change in OI 25%, price vs VWAP 15%. ±{optmod.BIAS_CUTOFF} or beyond "
+                     "reads bullish or bearish. More readings agreeing = a cleaner signal.")
+    part(c[1], "PCR OI · near spot", fmt(bias["pcr_oi"]), "pcr_oi",
+         "Put ÷ call open interest near spot. Above 1 = put-heavy (writers defending below).")
+    part(c[2], "PCR Vol · near spot", fmt(bias["pcr_vol"]), "pcr_vol",
+         "Put ÷ call volume near spot: today's flow.")
+    part(c[3], "PCR ΔOI · near spot", fmt(bias["pcr_chg_oi"]), "pcr_chg_oi",
+         "Put ÷ call change in OI near spot: positions added today. ∞ = puts added while "
+         "calls were cut.")
+    vw = sc.get("vwap")
+    c[4].metric("Price vs VWAP", "Above" if vw and vw > 0 else "Below" if vw else "—",
+                None if vw is None else ("bullish" if vw > 0 else "bearish"),
+                delta_color="normal", help="Whether price action agrees with the options reading.")
+    st.caption(f"Readings use strikes within ±{bias['width']:,.2f} of spot (the expected move), so "
+               "distant hedges don't swamp them. This reads current positioning — it is not a "
+               "tested forecast, and PCR can stay extreme while price keeps trending. "
+               "Educational info, not investment advice.")
+
+
+_MARKER_STYLE = {   # kind -> (band colour, band opacity, label colour)
+    "pin": ("#e0a800", 0.30, "#e0a800"),
+    "resistance": ("#2e9e4f", 0.25, "#2e9e4f"),
+    "support": ("#d9412b", 0.25, "#d9412b"),
+    "resistance_major": ("#2e9e4f", 0.10, "#2e9e4f"),
+    "support_major": ("#d9412b", 0.10, "#d9412b"),
+}
+
+
+def _oi_chart(view: pd.DataFrame, full: pd.DataFrame, spot: float, atm: float,
+              oi_long: pd.DataFrame):
+    """OI-by-strike bars with pins, nearest walls and largest walls marked."""
+    import altair as alt
+    shown = set(view["strike"])
+    marks = pd.DataFrame([m for m in optmod.strike_markers(full, spot) if m["strike"] in shown])
+    top = float(oi_long["OI"].max() or 1)
+    x = alt.X("strike:O", title="Strike", sort="ascending")
+    y_scale = alt.Scale(domain=[0, top * 1.25])
+    layers = []
+    if not marks.empty:
+        tops = view.set_index("strike")[["c_oi", "p_oi"]].max(axis=1)
+        marks["top"] = marks["strike"].map(tops).astype(float)
+        marks["band"] = marks["kind"].map(lambda k: _MARKER_STYLE[k][0])
+        marks["opacity"] = marks["kind"].map(lambda k: _MARKER_STYLE[k][1])
+        marks["ink"] = marks["kind"].map(lambda k: _MARKER_STYLE[k][2])
+        marks["what"] = marks["kind"].map({
+            "pin": "Pin: matched call and put OI", "resistance": "Nearest resistance",
+            "support": "Nearest support", "resistance_major": "Largest call OI above spot",
+            "support_major": "Largest put OI below spot"})
+        tip = [alt.Tooltip("strike:O", title="Strike"), alt.Tooltip("what:N", title="Marker")]
+        layers.append(alt.Chart(marks).mark_rect().encode(
+            x=x, color=alt.Color("band:N", scale=None),
+            opacity=alt.Opacity("opacity:Q", scale=None), tooltip=tip))
+    layers.append(alt.Chart(oi_long).mark_bar().encode(
+        x=x, y=alt.Y("OI:Q", scale=y_scale, title="OI"),
+        color=alt.Color("side:N", scale=alt.Scale(range=["#2e9e4f", "#7a1f2b"])),
+        xOffset="side:N", tooltip=["strike", "side", alt.Tooltip("OI:Q", format=",")]))
+    spot_df = pd.DataFrame({"strike": [atm], "y": [top * 1.17], "label": ["Spot"]})
+    layers.append(alt.Chart(spot_df).mark_rule(color="#1f5fbf", strokeWidth=2,
+                                               strokeDash=[6, 3]).encode(x=x))
+    layers.append(alt.Chart(spot_df).mark_text(color="#1f5fbf", fontWeight="bold",
+                                               fontSize=12, dx=18).encode(
+        x=x, y=alt.Y("y:Q", scale=y_scale, title="OI"), text="label:N"))
+    if not marks.empty:
+        layers.append(alt.Chart(marks).mark_text(fontWeight="bold", fontSize=12, dy=-9).encode(
+            x=x, y=alt.Y("top:Q", scale=y_scale, title="OI"), text="label:N",
+            color=alt.Color("ink:N", scale=None)))
+    return alt.layer(*layers).resolve_scale(color="independent")
+
+
 
 def _render_option_chain(ticker: str, expiry: str, n_strikes: int, log_it: bool,
                          alert: dict | None = None, market: str = "US") -> None:
@@ -2487,6 +2818,7 @@ def _render_option_chain(ticker: str, expiry: str, n_strikes: int, log_it: bool,
         chain, spot, source_timestamp = cached_option_chain(ticker, expiry, market)
     except Exception as exc:
         st.error(f"Could not load the {ticker} {expiry} chain: {exc}")
+        _browser_tab_alert(None)
         return
     try:
         vwap, last = cached_underlying_vwap(ticker, market, source_timestamp)
@@ -2495,6 +2827,7 @@ def _render_option_chain(ticker: str, expiry: str, n_strikes: int, log_it: bool,
     spot = spot or last
     if chain.empty or not spot:
         st.warning("Option chain or underlying price unavailable.")
+        _browser_tab_alert(None)
         return
 
     now = optmod.now_market(market)
@@ -2509,6 +2842,9 @@ def _render_option_chain(ticker: str, expiry: str, n_strikes: int, log_it: bool,
     atm = optmod.atm_strike(view["strike"], spot)
     s_win = optmod.summarize(view, spot, vwap)
     s_all = optmod.summarize(full, spot, vwap)
+    exp_range = optmod.weekly_range(full, spot, expiry, now, market)
+    bias = optmod.options_bias(full, spot, exp_range["move"]["band"], vwap)
+    s_win["bias_score"] = bias["score"]
     session_open = (optmod.nse_session_is_open(source_timestamp, now) if market == "India"
                     else optmod.us_session_is_open(now))
     oi_ok = optmod.oi_is_reliable(chain)
@@ -2534,6 +2870,9 @@ def _render_option_chain(ticker: str, expiry: str, n_strikes: int, log_it: bool,
         st.info("Market closed — price, VWAP and the option signal are from the last session, "
                 "and no intraday snapshots are logged until the next session opens.")
     prox = optmod.vwap_proximity(spot, vwap, alert["pct"]) if alert else None
+    at_vwap = bool(alert and alert["on"] and prox and prox["near"] and session_open)
+    _browser_tab_alert({"ticker": ticker, "bias": s_win["bias"], "pcr": s_win["signal_pcr"],
+                        "spot": spot, "vwap": vwap} if at_vwap else None)
     if market == "India" and vwap is None:
         st.caption("NSE VWAP is unavailable for this underlying. Indices are not traded, "
                    "and NSE cash quotes may be unavailable; the VWAP alert and option signal are disabled.")
@@ -2589,8 +2928,9 @@ def _render_option_chain(ticker: str, expiry: str, n_strikes: int, log_it: bool,
         st.warning(f"{'NSE' if market == 'India' else 'Yahoo'} returned near-zero ATM implied volatility for this chain; "
                    "treat the IV reading as unavailable and don't infer that IV is low.")
     st.caption(
-        f"Resistance (max call OI): **{s_win['max_call_oi_strike'] or '—'}** · "
-        f"Support (max put OI): **{s_win['max_put_oi_strike'] or '—'}** · "
+        f"Largest call OI above spot: **{s_win['max_call_oi_strike'] or '—'}** · "
+        f"Largest put OI below spot: **{s_win['max_put_oi_strike'] or '—'}** "
+        "(see **Weekly range** above for the nearest walls) · "
         + ("Change in OI is provided by NSE." if market == "India" else
            f"Change in OI vs snapshot of **{base_date}**." if base_date else
            "Change in OI appears after a snapshot from an earlier session exists "
@@ -2629,7 +2969,10 @@ def _render_option_chain(ticker: str, expiry: str, n_strikes: int, log_it: bool,
             "Time": lg["Time"], "Call Vol": lg["call_vol"], "Put Vol": lg["put_vol"],
             "Diff (P−C vol)": lg["put_vol"] - lg["call_vol"], "PCR (Vol)": lg["pcr_vol"],
             "PCR (OI)": lg["pcr_oi"], "PCR (ΔOI)": lg["pcr_chg_oi"],
-            "Option Signal": lg["signal"], "VWAP": lg["vwap"], "Price": lg["spot"],
+            "Option Signal": lg["signal"],
+            "Bias": pd.to_numeric(lg["bias_score"], errors="coerce") if "bias_score" in lg
+            else float("nan"),
+            "VWAP": lg["vwap"], "Price": lg["spot"],
             "Price vs VWAP": [("Above" if p >= v else "Below") if pd.notna(v) else "—"
                               for p, v in zip(lg["spot"], lg["vwap"])],
         }).iloc[::-1]
@@ -2639,7 +2982,7 @@ def _render_option_chain(ticker: str, expiry: str, n_strikes: int, log_it: bool,
                            "background-color:#d9412b;color:white" if v == "SELL" else ""),
                 subset=["Option Signal"]).format(
                 {"Call Vol": "{:,.0f}", "Put Vol": "{:,.0f}", "Diff (P−C vol)": "{:+,.0f}",
-                 "PCR (Vol)": "{:.2f}", "PCR (OI)": "{:.2f}", "PCR (ΔOI)": "{:.2f}",
+                 "PCR (Vol)": "{:.2f}", "PCR (OI)": "{:.2f}", "PCR (ΔOI)": "{:.2f}", "Bias": "{:+.0f}",
                  "VWAP": "{:,.2f}", "Price": "{:,.2f}"}, na_rep="—"),
             hide_index=True, use_container_width=True)
 
@@ -2684,14 +3027,26 @@ def _render_option_chain(ticker: str, expiry: str, n_strikes: int, log_it: bool,
 
     oi_long = view.melt("strike", ["c_oi", "p_oi"], "side", "OI")
     oi_long["side"] = oi_long["side"].map({"c_oi": "Call OI", "p_oi": "Put OI"})
-    st.markdown(f"**Open interest by strike** (ATM {atm:,.2f}; resistance = tallest call bar, "
-                "support = tallest put bar)")
-    st.altair_chart(
-        alt.Chart(oi_long).mark_bar().encode(
-            x=alt.X("strike:O", title="Strike"), y="OI:Q",
-            color=alt.Color("side:N", scale=alt.Scale(range=["#2e9e4f", "#7a1f2b"])),
-            xOffset="side:N", tooltip=["strike", "side", alt.Tooltip("OI:Q", format=",")]),
-        use_container_width=True)
+    st.markdown(f"#### 🧭 Options bias — expiry {expiry}")
+    _render_bias(bias, spot)
+    st.markdown(f"**Open interest by strike** (ATM {atm:,.2f})")
+    st.altair_chart(_oi_chart(view, full, spot, atm, oi_long), use_container_width=True)
+    st.markdown(
+        "<span style='background:rgba(224,168,0,.35);padding:1px 6px;border-radius:4px'>"
+        "<b>PIN</b></span> matched call and put OI — a magnet near expiry, not a wall &nbsp;·&nbsp; "
+        "<span style='background:rgba(46,158,79,.30);padding:1px 6px;border-radius:4px'>"
+        "<b>R</b></span> nearest resistance (call wall above spot) &nbsp;·&nbsp; "
+        "<span style='background:rgba(217,65,43,.30);padding:1px 6px;border-radius:4px'>"
+        "<b>S</b></span> nearest support (put wall below spot) &nbsp;·&nbsp; "
+        "<b>R largest / S largest</b> lighter band: biggest wall on that side, often a distant "
+        "hedge &nbsp;·&nbsp; <span style='color:#1f5fbf'><b>│ Spot</b></span> at-the-money strike. "
+        "In-the-money bars are older positions, not walls.",
+        unsafe_allow_html=True)
+    sessions = len(pd.bdate_range(now.date(), expiry))
+    st.markdown(f"#### 📐 Range to expiry {expiry}")
+    st.caption(f"Same method as the weekly range, on the expiry selected above "
+               f"(about {sessions} trading session{'s' if sessions != 1 else ''} to go).")
+    _range_view(exp_range, float(spot), "by this expiry", key="expiry")
 
 
 @st.cache_data(ttl=300, show_spinner=False)
@@ -2725,7 +3080,7 @@ with tab_opt:
                "Auto recognizes NSE index names and .NS symbols; select India for other NSE symbols.")
     oc_c = st.columns([2, 1, 2, 1, 1, 1])
     opt_ticker = oc_c[0].text_input("Ticker", value="SMH", key="opt_ticker").strip().upper()
-    opt_n = oc_c[1].number_input("Number of strikes", min_value=5, max_value=80, value=15,
+    opt_n = oc_c[1].number_input("Number of strikes", min_value=5, max_value=80, value=70,
                                  step=1, key="opt_n")
     opt_market = ("India" if opt_choice == "India (NSE)" or
                   (opt_choice == "Auto" and optmod.is_nse_ticker(opt_ticker)) else "US")
@@ -2743,8 +3098,10 @@ with tab_opt:
             except Exception as exc:
                 opt_error = opt_error or str(exc)
     if not opt_ticker:
+        _browser_tab_alert(None)
         st.info("Enter a ticker to load its option chain.")
     elif not opt_expiries:
+        _browser_tab_alert(None)
         st.warning(f"No option expiries available for **{opt_ticker}**. The symbol may not "
                    "have listed options, or the data source may be unavailable.")
         if opt_error:
@@ -2773,7 +3130,10 @@ with tab_opt:
         al_c = st.columns([1, 1, 2, 3])
         opt_alert = {
             "on": al_c[0].toggle("🔔 VWAP alert", value=True, key="opt_vwap_alert",
-                                 help="Blinking banner when price comes close to VWAP."),
+                                 help="Blinking banner when price comes close to VWAP. The "
+                                      "browser tab also blinks: red when options positioning is "
+                                      "bearish (PCR ≤ 0.8), green when bullish (PCR ≥ 1.2), "
+                                      "yellow when sideways."),
             "beep": al_c[1].toggle("🔊 Beep", value=True, key="opt_vwap_beep",
                                    help="Plays a beep in the browser when the alert fires."),
             "pct": al_c[2].number_input("Alert when within ± % of VWAP", min_value=0.01,
@@ -2788,6 +3148,7 @@ with tab_opt:
             if every:
                 cached_option_chain.clear()
                 cached_underlying_vwap.clear()
+            _render_weekly_range(opt_ticker, opt_expiries, opt_market, opt_log)
             _render_option_chain(opt_ticker, opt_exp, int(opt_n), opt_log, opt_alert, opt_market)
 
         _opt_fragment()
@@ -3229,6 +3590,9 @@ with tab_rotation:
                     continue
                 benchmark = benchmark_by_market[market]
                 benchmark_history = histories.get(rotation.history_symbol(benchmark, market))
+                bench_up = (rotation.benchmark_uptrend(benchmark_history)
+                            if benchmark_history is not None and not benchmark_history.empty
+                            else None)
                 quote_records = (india_quotes.to_dict("index") if market == "India" else {})
                 eligible_by_bucket = {}
                 for candidate in candidates.values():
@@ -3309,39 +3673,61 @@ with tab_rotation:
                         f"{alt['spec'].symbol} ({_rotation_value(alt['aum'], currency)})"
                         for alt in alternatives) or "—"
                     action_data = {**current, "Market": market}
+                    trend = rotation.trend_change(
+                        leader["history"], benchmark_history, current["composite"])
+                    model_action = rotation.rotation_action(action_data)
+                    if trend["change"].startswith(("🟢", "↗")):
+                        context = ("With the yearly uptrend" if current["yearly"] == 1 else
+                                   "Against the yearly downtrend — bounce, size small"
+                                   if current["yearly"] == -1 else "Yearly trend flat")
+                    elif trend["change"].startswith(("🔴", "↘")):
+                        context = ("With the yearly downtrend" if current["yearly"] == -1 else
+                                   "Pullback inside a yearly uptrend"
+                                   if current["yearly"] == 1 else "Yearly trend flat")
+                    else:
+                        context = ""
                     row = {
                         "Market": market, "Bucket": bucket,
-                        "Signal ETF": spec.symbol, "ETF name": spec.description,
+                        "Signal ETF": spec.symbol,
+                        "Trend change": trend["change"] or "— no change",
+                        "Entry status": rotation.entry_status(
+                            trend["change"], trend["sessions_ago"], bench_up, benchmark),
+                        "Flipped (sessions ago)": trend["sessions_ago"],
+                        "Composite 1W ago": trend["composite_week_ago"],
+                        "_composite_before_flip": trend["composite_before"],
+                        "Composite": current["composite"],
+                        "Trend label": current["label"],
+                        "Entry context": context,
+                        "Action": model_action,
+                        "Model action": model_action,
+                        "Y": current["yearly"], "M": current["monthly"],
+                        "W": current["weekly"], "D": current["daily"],
+                        "Quadrant": current["quadrant"],
+                        "Stretch": current["stretch"],
+                        "Price": leader["price"],
+                        "Buy (~1% above S1)": current["buy"],
+                        "Target (~1% below R1)": current["target"],
+                        "Stop (daily close < S2)": current["stop"],
+                        "ETF name": spec.description,
                         "Alternatives (AUM order)": alternate_text,
                         "AUM": _rotation_value(leader["aum"], currency),
                         "3M avg traded value": _rotation_value(
                             leader["average_traded_value"] / (10_000_000 if market == "India" else 1)
                             if leader["average_traded_value"] is not None else None,
                             "INR crore" if market == "India" else "USD"),
-                        "Price": leader["price"],
                         "NSE NAV (not iNAV)": leader["published_nav"],
                         "India top-5 delivery": holdings_delivery,
-                        "Y": current["yearly"], "M": current["monthly"],
-                        "W": current["weekly"], "D": current["daily"],
-                        "Composite": current["composite"],
-                        "Trend label": current["label"],
-                        "Quadrant": current["quadrant"],
                         "RS-Ratio": current["rs_ratio"],
                         "RS-Momentum 4W %": (
                             current["rs_momentum"] * 100
                             if current["rs_momentum"] is not None else None),
-                        "Stretch": current["stretch"], "Gap Z": current["z"],
+                        "Gap Z": current["z"],
                         "% from 52W high": current["from_high_pct"],
                         "Weekly RSI": current["weekly_rsi"],
                         "Support 1": current["support1"],
                         "Support 2": current["support2"],
                         "Resistance 1": current["resistance1"],
                         "Resistance 2": current["resistance2"],
-                        "Buy (~1% above S1)": current["buy"],
-                        "Target (~1% below R1)": current["target"],
-                        "Stop (daily close < S2)": current["stop"],
-                        "Model action": rotation.rotation_action(action_data),
-                        "Action": rotation.rotation_action(action_data),
                         "Data as of": current["as_of"],
                         "Quote source": source_url,
                         "_kind": spec.kind,
@@ -3349,10 +3735,17 @@ with tab_rotation:
                         "_quadrant_last_week": previous.get("quadrant", "Unavailable"),
                         "_stretch_last_week": previous.get("stretch", "Unavailable"),
                         "_signal_rank": leader["aum"],
+                        "_trend_rank": trend["rank"],
                     }
                     output_rows.append(row)
+                # Fresh trend flips first (bullish, then bearish, then into neutral),
+                # newest flip first; everything else by composite, strongest first.
                 rotation_rows_by_market[market] = sorted(
-                    output_rows, key=lambda row: row["Composite"], reverse=True)
+                    output_rows, key=lambda row: (
+                        row["_trend_rank"],
+                        row["Flipped (sessions ago)"]
+                        if row["Flipped (sessions ago)"] is not None else 99,
+                        -row["Composite"]))
                 rotation_missing_by_market[market] = missing_by_market[market]
 
             st.session_state["sector_rotation_results"] = {
@@ -3449,7 +3842,73 @@ with tab_rotation:
 
             display = pd.DataFrame(rows).drop(
                 columns=["Market", "_kind", "_quadrant_last_week", "_stretch_last_week",
-                         "_signal_rank", "_alternative_symbols"], errors="ignore")
+                         "_signal_rank", "_alternative_symbols", "_trend_rank",
+                         "_composite_before_flip"],
+                errors="ignore")
+            # "Model action" only differs from "Action" when the India iNAV gate
+            # changed it; otherwise it is a duplicate column.
+            if (display["Model action"] == display["Action"]).all():
+                display = display.drop(columns=["Model action"])
+            if "iNAV deviation %" in display:
+                deviation = display.pop("iNAV deviation %")
+                display.insert(display.columns.get_loc("Action") + 1,
+                               "iNAV deviation %", deviation)
+
+            flips = [row for row in rows
+                     if row["Trend change"].startswith(("🟢", "🔴", "↗", "↘"))]
+            st.markdown(f"#### 🔄 Trend changes in the last {rotation.TREND_LOOKBACK} sessions")
+            if flips:
+                st.dataframe(
+                    pd.DataFrame([{
+                        "Bucket": row["Bucket"],
+                        "ETF": _rotation_chart_url(row["Signal ETF"], market),
+                        "Change": row["Trend change"],
+                        "Entry status": row["Entry status"],
+                        "Flipped": ("—" if row["Flipped (sessions ago)"] is None else
+                                    "today" if row["Flipped (sessions ago)"] == 0 else
+                                    f"{row['Flipped (sessions ago)']} sessions ago"),
+                        "Composite": (
+                            f"{row['_composite_before_flip']:+.2f} → {row['Composite']:+.2f}"
+                            if row["_composite_before_flip"] is not None else
+                            f"{row['Composite 1W ago']:+.2f} (1W ago) → {row['Composite']:+.2f}"),
+                        "Y M W D": " ".join(f"{row[k]:+d}" for k in ("Y", "M", "W", "D")),
+                        "Entry context": row["Entry context"],
+                        "Stretch": row["Stretch"],
+                        "Action": row["Action"],
+                        "Buy": row["Buy (~1% above S1)"],
+                        "Stop": row["Stop (daily close < S2)"],
+                    } for row in flips]),
+                    hide_index=True, use_container_width=True,
+                    height=38 + 35 * len(flips),
+                    column_config={
+                        "ETF": _rotation_chart_column("ETF"),
+                        "Composite": st.column_config.TextColumn(
+                            "Composite before flip → now"),
+                        "Buy": st.column_config.NumberColumn(format=f"{symbol}%.2f"),
+                        "Stop": st.column_config.NumberColumn(format=f"{symbol}%.2f"),
+                    },
+                    key=f"rotation_flips_{market}",
+                )
+                st.caption(
+                    "🟢 = the composite crossed into bullish (≥ +0.20), 🔴 = into bearish "
+                    "(≤ −0.20). Bearish → Bullish means it was bearish before any neutral "
+                    "pause. ↗/↘ = composite moved ≥ 0.40 in a week without flipping yet — "
+                    "an early warning, not an entry. **Entry status** follows a one-year "
+                    "backtest of every flip: about a third of Bearish → Bullish flips "
+                    "reverse the next day, so the entry is the close one session after the "
+                    "flip (✅); waiting longer gave up more than it saved (🕒). The edge is "
+                    "small — 54% of confirmed flips were up 10 sessions later, +0.6% on "
+                    "average vs +0.3% for any day — so treat it as a filter, not a "
+                    "standalone trade. US bullish flips with SPY below its 50-day average "
+                    "lost money (⛔). Bearish flips only worked as exits when the benchmark "
+                    "was below its 50-day average. Use the stop.")
+            else:
+                st.caption("No ETF crossed between bullish and bearish in this window.")
+
+            st.markdown("#### All signal ETFs")
+            st.caption("Ordered: bullish flips, bearish flips, moves into neutral, "
+                       "improving, weakening, then the rest by composite (strongest first). "
+                       "Within a group, the newest flip comes first.")
             chart_display = display.copy()
             chart_display["Signal ETF"] = [
                 _rotation_chart_url(row["Signal ETF"], market) for row in rows]
@@ -3474,7 +3933,32 @@ with tab_rotation:
                         "Price", format=f"{symbol}%.2f"),
                     "NSE NAV (not iNAV)": st.column_config.NumberColumn(
                         "NSE NAV (not iNAV)", format="₹%.4f"),
-                    "Composite": st.column_config.NumberColumn("Composite", format="%.2f"),
+                    "Composite": st.column_config.NumberColumn(
+                        "Composite", format="%+.2f",
+                        help="0.2×Y + 0.3×M + 0.3×W + 0.2×D. ≥ +0.20 bullish, "
+                             "≤ −0.20 bearish."),
+                    "Composite 1W ago": st.column_config.NumberColumn(
+                        "Composite 1W ago", format="%+.2f"),
+                    "Flipped (sessions ago)": st.column_config.NumberColumn(
+                        "Flipped (sessions ago)", format="%d",
+                        help="0 = the composite changed side today."),
+                    "Y": st.column_config.NumberColumn(
+                        "Y", help="Yearly trend: monthly bars vs 12-month average, 12-month "
+                                  "return vs the benchmark, and the average's slope."),
+                    "M": st.column_config.NumberColumn(
+                        "M", help="Monthly: 10-month average, 3-month return vs the "
+                                  "benchmark, monthly MACD."),
+                    "W": st.column_config.NumberColumn(
+                        "W", help="Weekly: price vs 10/30-week averages, weekly MACD, "
+                                  "relative strength vs its 10-week average."),
+                    "D": st.column_config.NumberColumn(
+                        "D", help="Daily: price vs 20/50-day averages, daily MACD, RSI vs 50."),
+                    "Action": st.column_config.TextColumn(
+                        "Action", help="Rule matrix from trend label, RRG quadrant and "
+                                       "stretch. India: then gated by your live iNAV."),
+                    "Model action": st.column_config.TextColumn(
+                        "Model action", help="The rule-matrix action before the India "
+                                             "iNAV gate."),
                     "RS-Ratio": st.column_config.NumberColumn("RS-Ratio", format="%.3f"),
                     "RS-Momentum 4W %": st.column_config.NumberColumn(
                         "RS-Momentum 4W %", format="%.2f%%"),
