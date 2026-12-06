@@ -188,6 +188,37 @@ class OptionChainTests(unittest.TestCase):
         self.assertEqual(opt.options_bias(with_chg, 440, 12)["scores"]["pcr_chg_oi"], 1.0)
         self.assertIsNone(opt.options_bias(chain([0] * 5, [0] * 5, [0] * 5, [0] * 5), 440, 12)["score"])
 
+    def test_change_in_oi_score_scales_with_size(self):
+        base = pd.DataFrame({"strike": [440.0, 445.0], "c_oi": [50_000, 50_000],
+                             "p_oi": [50_000, 50_000], "c_volume": [1000, 1000],
+                             "p_volume": [1000, 1000]})
+        # Puts added, calls cut: an infinite PCR, but only 300 contracts on 200k OI.
+        tiny = base.assign(p_chg_oi=100.0, c_chg_oi=-50.0)
+        score = opt.options_bias(tiny, 442, 10)["scores"]["pcr_chg_oi"]
+        self.assertAlmostEqual(score, 300 / 20_000)
+        self.assertEqual(opt.options_bias(tiny, 442, 10)["pcr_chg_oi"], float("inf"))
+        # A shift worth 10% of near-spot OI scores fully; bearish flow is negative.
+        big = base.assign(p_chg_oi=15_000.0, c_chg_oi=-5_000.0)
+        self.assertEqual(opt.options_bias(big, 442, 10)["scores"]["pcr_chg_oi"], 1.0)
+        bear = base.assign(p_chg_oi=1_000.0, c_chg_oi=6_000.0)
+        self.assertAlmostEqual(opt.options_bias(bear, 442, 10)["scores"]["pcr_chg_oi"], -0.5)
+
+    def test_options_bias_refuses_illiquid_chains(self):
+        # NIFTYNXT50-like: single-digit OI per strike must not read as -100 bearish.
+        thin = pd.DataFrame({"strike": [72000.0, 72500.0, 73000.0, 73500.0],
+                             "c_oi": [7, 0, 5, 1], "p_oi": [0, 0, 5, 0],
+                             "c_volume": [2, 0, 1, 0], "p_volume": [0, 0, 0, 0]})
+        out = opt.options_bias(thin, 73500, 2600, 73400)
+        self.assertEqual(out["label"], "Illiquid")
+        self.assertIsNone(out["score"])
+        self.assertEqual(out["liquidity"]["oi"], 18)
+        self.assertTrue(opt.is_illiquid(thin, 73500, 2600))
+        # Enough OI but almost no volume: OI counts, the volume reading is dropped.
+        deep = thin.assign(c_oi=[700, 0, 500, 100], p_oi=[0, 0, 500, 0])
+        out = opt.options_bias(deep, 73500, 2600)
+        self.assertIsNone(out["scores"]["pcr_vol"])
+        self.assertIsNotNone(out["score"])
+
     def test_signal_needs_vwap_confirmation(self):
         self.assertEqual(opt.signal(1.5, 100, 99), "BUY")
         self.assertEqual(opt.signal(1.5, 98, 99), "NEUTRAL")

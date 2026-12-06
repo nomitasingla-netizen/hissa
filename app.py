@@ -2599,7 +2599,19 @@ def _render_weekly_range(ticker: str, expiries: tuple, market: str, log_it: bool
             st.warning("Yahoo is reporting little or no open interest for this expiry right now, "
                        "so the walls below are unreliable until it refreshes.")
     wr = optmod.weekly_range(chain, float(spot), expiry, now, market)
+    _illiquid_range_warning(chain, float(spot), wr)
     _range_view(wr, float(spot), "this week", key="weekly")
+
+
+def _illiquid_range_warning(chain, spot: float, wr: dict) -> None:
+    width = max(wr["move"]["band"] or 0.05 * spot, 0.02 * spot)
+    liq = optmod.near_spot_liquidity(chain, spot, width)
+    if liq["oi"] < optmod.BIAS_MIN_OI:
+        st.warning(
+            f"Thin option market: only {liq['oi']:,.0f} contracts of open interest near "
+            "spot, so the walls and pin below are a few contracts each and don't mark real "
+            "support or resistance. The expected-move band (from implied volatility) is "
+            "still a rough guide if the option prices are fresh.")
 
 
 def _range_view(wr: dict, spot: float, period: str, key: str) -> None:
@@ -2721,6 +2733,15 @@ def _bias_gauge(bias: dict) -> None:
 
 def _render_bias(bias: dict, spot: float) -> None:
     sc = bias["scores"]
+    if bias["label"] == "Illiquid":
+        liq = bias["liquidity"]
+        st.warning(
+            f"**Too illiquid to read a bias.** Only {liq['oi']:,.0f} contracts of open "
+            f"interest and {liq['volume']:,.0f} traded within ±{bias['width']:,.0f} of spot "
+            f"(need at least {optmod.BIAS_MIN_OI:,}). With so few contracts, one trade "
+            "swings the PCR, so it says nothing about direction. Use the underlying's "
+            "chart, or a liquid proxy (e.g. NIFTY or BANKNIFTY options).")
+        return
     if bias["score"] is None:
         st.info("Not enough option data near spot to read a bias for this expiry.")
         return
@@ -2730,8 +2751,12 @@ def _render_bias(bias: dict, spot: float) -> None:
         v = sc.get(key)
         word = ("—" if v is None else "bullish" if v >= 0.25 else "bearish" if v <= -0.25
                 else "neutral")
-        col.metric(title, value, None if v is None else f"{word} ({v:+.2f})",
-                   delta_color="normal" if v is None or abs(v) >= 0.25 else "off",
+        # Lead with the signed score so the arrow and colour follow the direction.
+        col.metric(title, value,
+                   "too few contracts" if v is None and value != "—" else
+                   None if v is None else f"{v:+.2f} {word}",
+                   delta_color="off" if v is None or abs(v) < 0.25 else "normal",
+                   delta_arrow="off" if v is None else "auto",
                    help=help_text)
 
     def fmt(x):
@@ -2740,6 +2765,7 @@ def _render_bias(bias: dict, spot: float) -> None:
     c = st.columns(5)
     c[0].metric("Bias", f"{bias['label']} {bias['score']:+d}",
                 f"{bias['agree']} of {bias['used']} readings agree", delta_color="off",
+                delta_arrow="off",
                 help=f"Weighted score from −100 to +100: PCR by OI 35%, PCR by volume 25%, "
                      f"PCR by change in OI 25%, price vs VWAP 15%. ±{optmod.BIAS_CUTOFF} or beyond "
                      "reads bullish or bearish. More readings agreeing = a cleaner signal.")
@@ -2749,10 +2775,11 @@ def _render_bias(bias: dict, spot: float) -> None:
          "Put ÷ call volume near spot: today's flow.")
     part(c[3], "PCR ΔOI · near spot", fmt(bias["pcr_chg_oi"]), "pcr_chg_oi",
          "Put ÷ call change in OI near spot: positions added today. ∞ = puts added while "
-         "calls were cut.")
+         "calls were cut. The score uses the size of the shift: net puts added minus calls "
+         f"added, where {optmod.CHG_OI_SPAN:.0%} of the OI near spot scores ±1.")
     vw = sc.get("vwap")
     c[4].metric("Price vs VWAP", "Above" if vw and vw > 0 else "Below" if vw else "—",
-                None if vw is None else ("bullish" if vw > 0 else "bearish"),
+                None if vw is None else ("+ bullish" if vw > 0 else "- bearish"),
                 delta_color="normal", help="Whether price action agrees with the options reading.")
     st.caption(f"Readings use strikes within ±{bias['width']:,.2f} of spot (the expected move), so "
                "distant hedges don't swamp them. This reads current positioning — it is not a "
@@ -3046,6 +3073,7 @@ def _render_option_chain(ticker: str, expiry: str, n_strikes: int, log_it: bool,
     st.markdown(f"#### 📐 Range to expiry {expiry}")
     st.caption(f"Same method as the weekly range, on the expiry selected above "
                f"(about {sessions} trading session{'s' if sessions != 1 else ''} to go).")
+    _illiquid_range_warning(full, float(spot), exp_range)
     _range_view(exp_range, float(spot), "by this expiry", key="expiry")
 
 

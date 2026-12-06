@@ -455,7 +455,8 @@ def load_log(ticker: str, expiry: str, root: Path = SNAPSHOT_DIR) -> pd.DataFram
 
 # ---------------------------------------------------------------- weekly range
 WALL_MULT = 2.0      # a wall needs at least 2x the median open interest on its side
-WALL_SHARE = 0.05    # ...and at least 5% of that side's largest strike
+WALL_SHARE = 0.15    # ...and at least 15% of that side's largest strike near spot
+                     # (5% let 3k-contract strikes count on BANKNIFTY's 25k-60k chain)
 WALL_MIN_GAP = 0.0025  # a wall must be more than 0.25% from spot, not the ATM strike
 PIN_MULT = 4.0       # both legs of a pin strike need at least 4x the median leg OI,
 PIN_BALANCE = 0.6    # call and put OI within 60% of each other,
@@ -654,6 +655,27 @@ def strike_markers(chain: pd.DataFrame, spot: float) -> list[dict]:
 BIAS_WEIGHTS = {"pcr_oi": 0.35, "pcr_vol": 0.25, "pcr_chg_oi": 0.25, "vwap": 0.15}
 BIAS_CUTOFF = 25     # score at or beyond +/-25 reads as bullish / bearish
 PCR_SPAN = 0.4       # PCR 1.4 or more scores +1, 0.6 or less scores -1
+# Minimum contracts near spot before a PCR reading counts. Below these, a single
+# trade swings the ratio (e.g. NIFTYNXT50 with single-digit OI per strike).
+BIAS_MIN_OI = 500
+BIAS_MIN_VOLUME = 200
+BIAS_MIN_CHG_OI = 100
+CHG_OI_SPAN = 0.10   # net put-minus-call OI added worth 10% of near-spot OI scores +/-1
+
+
+def near_spot_liquidity(chain: pd.DataFrame, spot: float, width: float) -> dict:
+    """Total call+put OI, volume and |change in OI| at strikes within `width` of spot."""
+    near = chain[(chain["strike"] - spot).abs() <= width]
+    chg = 0.0
+    if {"c_chg_oi", "p_chg_oi"}.issubset(near.columns):
+        chg = float(near["c_chg_oi"].abs().sum() + near["p_chg_oi"].abs().sum())
+    return {"oi": float(near["c_oi"].sum() + near["p_oi"].sum()),
+            "volume": float(near["c_volume"].sum() + near["p_volume"].sum()),
+            "chg_oi": chg}
+
+
+def is_illiquid(chain: pd.DataFrame, spot: float, width: float) -> bool:
+    return near_spot_liquidity(chain, spot, width)["oi"] < BIAS_MIN_OI
 
 
 def _pcr_score(pcr: float | None) -> float | None:
@@ -662,6 +684,22 @@ def _pcr_score(pcr: float | None) -> float | None:
     if math.isinf(pcr):
         return 1.0
     return max(-1.0, min(1.0, (pcr - 1.0) / PCR_SPAN))
+
+
+def _chg_oi_score(near: pd.DataFrame, near_oi: float) -> float | None:
+    """Size-aware change-in-OI score.
+
+    Net bullish flow = puts added minus calls added (put writing and call unwinding
+    are bullish; call writing and put unwinding bearish), measured against the OI
+    already near spot. A ratio alone can't do this: "puts added, calls cut" is an
+    infinite PCR whether 50 or 50,000 contracts moved.
+    """
+    if not {"c_chg_oi", "p_chg_oi"}.issubset(near.columns) or near_oi <= 0:
+        return None
+    if not near["c_chg_oi"].notna().any():
+        return None
+    net = float(near["p_chg_oi"].sum() - near["c_chg_oi"].sum())
+    return max(-1.0, min(1.0, net / (CHG_OI_SPAN * near_oi)))
 
 
 def options_bias(chain: pd.DataFrame, spot: float, band: float | None = None,
@@ -675,8 +713,8 @@ def options_bias(chain: pd.DataFrame, spot: float, band: float | None = None,
 
     * PCR by OI (35%): where positions sit.
     * PCR by volume (25%): today's flow.
-    * PCR by change in OI (25%): positions added today; one side adding while the
-      other cuts counts fully for that side.
+    * Change in OI (25%): net puts added minus calls added, scaled by the OI near
+      spot (CHG_OI_SPAN), so a tiny shift can't score fully bullish or bearish.
     * Price vs VWAP (15%): whether price action agrees.
 
     Missing components are dropped and the rest re-weighted. This is a reading
@@ -689,16 +727,25 @@ def options_bias(chain: pd.DataFrame, spot: float, band: float | None = None,
     chg = None
     if {"c_chg_oi", "p_chg_oi"}.issubset(near.columns) and near["c_chg_oi"].notna().any():
         chg, _, _ = chg_oi_view(float(near["p_chg_oi"].sum()), float(near["c_chg_oi"].sum()))
+    liq = near_spot_liquidity(chain, spot, width)
     scores = {
-        "pcr_oi": _pcr_score(pcr_oi),
-        "pcr_vol": _pcr_score(pcr_vol),
-        "pcr_chg_oi": _pcr_score(chg),
+        "pcr_oi": _pcr_score(pcr_oi) if liq["oi"] >= BIAS_MIN_OI else None,
+        "pcr_vol": _pcr_score(pcr_vol) if liq["volume"] >= BIAS_MIN_VOLUME else None,
+        "pcr_chg_oi": (_chg_oi_score(near, liq["oi"])
+                       if liq["chg_oi"] >= BIAS_MIN_CHG_OI else None),
         "vwap": None if not vwap else (1.0 if spot >= vwap else -1.0),
     }
+    if scores["pcr_oi"] is None:
+        # Without enough open interest the options reading is noise; don't let
+        # a thin volume or VWAP reading stand in for it.
+        return {"score": None, "label": "Illiquid", "agree": 0, "used": 0,
+                "scores": scores, "pcr_oi": pcr_oi, "pcr_vol": pcr_vol,
+                "pcr_chg_oi": chg, "width": width, "liquidity": liq}
     used = {k: v for k, v in scores.items() if v is not None}
     if not used:
         return {"score": None, "label": "No data", "agree": 0, "used": 0, "scores": scores,
-                "pcr_oi": pcr_oi, "pcr_vol": pcr_vol, "pcr_chg_oi": chg, "width": width}
+                "pcr_oi": pcr_oi, "pcr_vol": pcr_vol, "pcr_chg_oi": chg, "width": width,
+                "liquidity": liq}
     weight = sum(BIAS_WEIGHTS[k] for k in used)
     score = round(100 * sum(BIAS_WEIGHTS[k] * v for k, v in used.items()) / weight)
     label = ("Bullish" if score >= BIAS_CUTOFF else "Bearish" if score <= -BIAS_CUTOFF
@@ -709,4 +756,4 @@ def options_bias(chain: pd.DataFrame, spot: float, band: float | None = None,
         agree = sum(1 for v in used.values() if v * score > 0)
     return {"score": score, "label": label, "agree": agree, "used": len(used),
             "scores": scores, "pcr_oi": pcr_oi, "pcr_vol": pcr_vol, "pcr_chg_oi": chg,
-            "width": width}
+            "width": width, "liquidity": liq}
