@@ -298,10 +298,16 @@ def us_session_is_open(now: datetime) -> bool:
     return local.weekday() < 5 and time(9, 30) <= local.time() <= time(16, 0)
 
 
-def oi_is_reliable(chain: pd.DataFrame) -> bool:
-    """False when the feed reports less open interest than volume, e.g. Yahoo
-    before the US open or on expiry day, when OI is often blank or zero."""
+def oi_is_reliable(chain: pd.DataFrame, market: str = "US") -> bool:
+    """False when the feed's open interest can't be trusted.
+
+    Yahoo (U.S.): OI below volume means OI is blank or stale, as before the U.S.
+    open or on expiry day. NSE: index and stock options routinely trade many times
+    their OI in a day, so only a chain with no OI at all is unreliable.
+    """
     oi = chain["c_oi"].sum() + chain["p_oi"].sum()
+    if market == "India":
+        return bool(oi > 0)
     return bool(oi > 0 and oi >= chain["c_volume"].sum() + chain["p_volume"].sum())
 
 
@@ -703,7 +709,7 @@ def _chg_oi_score(near: pd.DataFrame, near_oi: float) -> float | None:
 
 
 def options_bias(chain: pd.DataFrame, spot: float, band: float | None = None,
-                 vwap: float | None = None) -> dict:
+                 vwap: float | None = None, market: str = "US") -> dict:
     """Combine PCR readings near spot into one bullish/bearish score (-100..+100).
 
     Only strikes within the expected move (at least +/-2%, +/-5% when the move is
@@ -728,24 +734,36 @@ def options_bias(chain: pd.DataFrame, spot: float, band: float | None = None,
     if {"c_chg_oi", "p_chg_oi"}.issubset(near.columns) and near["c_chg_oi"].notna().any():
         chg, _, _ = chg_oi_view(float(near["p_chg_oi"].sum()), float(near["c_chg_oi"].sum()))
     liq = near_spot_liquidity(chain, spot, width)
+    # Yahoo often reports zero OI before the U.S. open and on expiry day. That is
+    # missing data, not an illiquid market: drop the OI readings (change in OI
+    # against a zero chain is meaningless too) and read volume instead.
+    oi_missing = not oi_is_reliable(chain, market)
     scores = {
-        "pcr_oi": _pcr_score(pcr_oi) if liq["oi"] >= BIAS_MIN_OI else None,
+        "pcr_oi": (_pcr_score(pcr_oi)
+                   if not oi_missing and liq["oi"] >= BIAS_MIN_OI else None),
         "pcr_vol": _pcr_score(pcr_vol) if liq["volume"] >= BIAS_MIN_VOLUME else None,
         "pcr_chg_oi": (_chg_oi_score(near, liq["oi"])
-                       if liq["chg_oi"] >= BIAS_MIN_CHG_OI else None),
+                       if not oi_missing and liq["chg_oi"] >= BIAS_MIN_CHG_OI else None),
         "vwap": None if not vwap else (1.0 if spot >= vwap else -1.0),
     }
-    if scores["pcr_oi"] is None:
+    if oi_missing:
+        pcr_oi, chg = None, None
+        if scores["pcr_vol"] is None:
+            return {"score": None, "label": "OI missing", "agree": 0, "used": 0,
+                    "scores": scores, "pcr_oi": None, "pcr_vol": pcr_vol,
+                    "pcr_chg_oi": None, "width": width, "liquidity": liq,
+                    "oi_missing": True}
+    elif scores["pcr_oi"] is None:
         # Without enough open interest the options reading is noise; don't let
         # a thin volume or VWAP reading stand in for it.
         return {"score": None, "label": "Illiquid", "agree": 0, "used": 0,
                 "scores": scores, "pcr_oi": pcr_oi, "pcr_vol": pcr_vol,
-                "pcr_chg_oi": chg, "width": width, "liquidity": liq}
+                "pcr_chg_oi": chg, "width": width, "liquidity": liq, "oi_missing": False}
     used = {k: v for k, v in scores.items() if v is not None}
     if not used:
         return {"score": None, "label": "No data", "agree": 0, "used": 0, "scores": scores,
                 "pcr_oi": pcr_oi, "pcr_vol": pcr_vol, "pcr_chg_oi": chg, "width": width,
-                "liquidity": liq}
+                "liquidity": liq, "oi_missing": oi_missing}
     weight = sum(BIAS_WEIGHTS[k] for k in used)
     score = round(100 * sum(BIAS_WEIGHTS[k] * v for k, v in used.items()) / weight)
     label = ("Bullish" if score >= BIAS_CUTOFF else "Bearish" if score <= -BIAS_CUTOFF
@@ -756,4 +774,390 @@ def options_bias(chain: pd.DataFrame, spot: float, band: float | None = None,
         agree = sum(1 for v in used.values() if v * score > 0)
     return {"score": score, "label": label, "agree": agree, "used": len(used),
             "scores": scores, "pcr_oi": pcr_oi, "pcr_vol": pcr_vol, "pcr_chg_oi": chg,
-            "width": width, "liquidity": liq}
+            "width": width, "liquidity": liq, "oi_missing": oi_missing}
+
+
+# ---------------------------------------------------------------- trade plan
+PLAN_STRONG = 50          # |bias| at or above this is strong enough to buy premium
+PLAN_MIN_RR = 1.5         # a directional trade needs reward >= 1.5x risk
+PLAN_STOP_BUFFER = 0.10   # stop sits 10% of the expected move beyond the wall
+PLAN_MIN_STOP = 0.25      # ...and at least 25% of the expected move from spot
+PLAN_FALLBACK = 0.5       # without a wall, the stop sits half the expected move away
+PLAN_MIN_CREDIT = 0.10    # a credit spread must collect >= 10% of its width
+PLAN_LONG_DAYS = 10       # beyond this many days, buy premium rather than sell it
+PLAN_MIN_READINGS = 2     # a trade needs at least two bias readings, not one
+PLAN_MAX_PREMIUM_LOSS = 0.5   # a bought option is cut at half its premium at most
+PLAN_CONDOR_MIN = 0.5     # condor short strikes must be >= half the expected move away
+PLAN_SPREAD_MIN = 0.25    # a directional credit spread's short strike >= 1/4 of it
+PLAN_NEAR_WALL = 0.25     # "near the wall" = within a quarter of the expected move
+
+
+def _norm_cdf(x: float) -> float:
+    return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
+
+
+def bs_price(spot: float, strike: float, years: float, iv: float | None, kind: str) -> float:
+    """Black-Scholes price (zero rate, no dividends); intrinsic value at expiry."""
+    intrinsic = max(0.0, spot - strike) if kind == "c" else max(0.0, strike - spot)
+    if years <= 0 or not iv or iv <= 0 or spot <= 0 or strike <= 0:
+        return intrinsic
+    sd = iv * math.sqrt(years)
+    d1 = (math.log(spot / strike) + 0.5 * sd * sd) / sd
+    d2 = d1 - sd
+    if kind == "c":
+        return spot * _norm_cdf(d1) - strike * _norm_cdf(d2)
+    return strike * _norm_cdf(-d2) - spot * _norm_cdf(-d1)
+
+
+def _leg(chain: pd.DataFrame, strike: float, kind: str, fallback_iv: float | None,
+         years: float, spot: float) -> dict:
+    """Premium and IV for one strike.
+
+    The strike's own IV is used when it is within 0.5-2x the ATM IV, otherwise the
+    ATM IV. The last traded price is used when it is within 0.6-1.6x the model
+    price; outside that it is probably stale (traded when the underlying was
+    elsewhere), so the model price is used instead and flagged.
+    """
+    row = chain[chain["strike"] == strike].iloc[0]
+    iv = row.get(f"{kind}_iv")
+    iv = float(iv) if iv is not None and pd.notna(iv) and iv > 0.01 else None
+    if fallback_iv and (iv is None or not 0.5 * fallback_iv <= iv <= 2 * fallback_iv):
+        iv = fallback_iv
+    model = bs_price(spot, strike, years, iv, kind)
+    last = row.get(f"{kind}_last")
+    last = float(last) if last is not None and pd.notna(last) and last > 0 else None
+    if last is not None and (model < 0.05 or 0.6 <= last / model <= 1.6):
+        return {"strike": strike, "kind": kind, "premium": last, "iv": iv,
+                "estimated": False, "stale": False}
+    return {"strike": strike, "kind": kind, "premium": model, "iv": iv,
+            "estimated": True, "stale": last is not None, "last": last}
+
+
+def _neighbour(strikes: list[float], strike: float, step: int) -> float | None:
+    if strike not in strikes:
+        return None
+    j = strikes.index(strike) + step
+    return strikes[j] if 0 <= j < len(strikes) else None
+
+
+def _directional_levels(direction: str, spot: float, wr: dict) -> dict:
+    """Underlying stop and target for a long (bull) or short (bear) view."""
+    band = wr["move"]["band"] or 0.02 * spot
+    sign = 1 if direction == "bull" else -1
+    wall_against = wr["support"] if direction == "bull" else wr["resistance"]
+    min_stop = PLAN_MIN_STOP * band
+    if wall_against is not None and abs(spot - wall_against) <= band:
+        stop = wall_against - sign * PLAN_STOP_BUFFER * band
+        stop_basis = ("below the put wall " if direction == "bull"
+                      else "above the call wall ") + f"{wall_against:,.2f}"
+    else:
+        stop = spot - sign * PLAN_FALLBACK * band
+        stop_basis = "half the expected move (no wall within reach)"
+    if abs(spot - stop) > PLAN_FALLBACK * band:
+        stop = spot - sign * PLAN_FALLBACK * band
+        stop_basis = "half the expected move (the wall is farther than that)"
+    if abs(spot - stop) < min_stop:
+        stop = spot - sign * min_stop
+        stop_basis += " — widened to a quarter of the expected move"
+    risk = abs(spot - stop)
+    # Targets: the next walls/pins in the trade's direction, then the band edge.
+    ahead = [("call wall", wr["resistance"]), ("largest call wall", wr["resistance_major"])]
+    if direction == "bear":
+        ahead = [("put wall", wr["support"]), ("largest put wall", wr["support_major"])]
+    ahead += [("pin", p) for p in wr["pins"]]
+    ahead.append(("expected-move edge", spot + sign * band))
+    by_level: dict[float, str] = {}
+    for name, lvl in ahead:      # one entry per level; the first name wins
+        if (lvl is not None and sign * (lvl - spot) > WALL_MIN_GAP * spot
+                and abs(lvl - spot) <= band * 1.0001):
+            by_level.setdefault(float(lvl), name)
+    candidates = sorted(by_level.items(), key=lambda item: abs(item[0] - spot))
+    # The first wall or pin in the way is the target: a trade that only pays if
+    # price breaks through it isn't counted as having room.
+    target, target_basis = candidates[0] if candidates else (None, None)
+    beyond = candidates[1] if len(candidates) > 1 else (None, None)
+    rr = abs(target - spot) / risk if target is not None and risk > 0 else None
+    return {"stop": stop, "stop_basis": stop_basis, "target": target,
+            "target_basis": target_basis, "rr": rr, "risk": risk,
+            "next": beyond[0], "next_basis": beyond[1]}
+
+
+def trade_plan(chain: pd.DataFrame, spot: float, expiry: str, now: datetime,
+               bias: dict, wr: dict, vwap: float | None = None,
+               market: str = "US", session_open: bool = True) -> dict:
+    """Turn the options bias into a direction, an option trade, a stop and a target.
+
+    Direction comes from the bias score (+/-BIAS_CUTOFF) with price vs VWAP as the
+    entry trigger. The option trade depends on time to expiry and conviction:
+
+    * Expiry today: buy the at-the-money call/put. Time decay is too fast for
+      anything but a quick move, so there is a time stop before the close.
+    * Later expiry, strong bias (|score| >= PLAN_STRONG) or more than
+      PLAN_LONG_DAYS away: buy one strike in the money (higher delta, less decay).
+    * Later expiry, moderate bias: sell a credit spread at the wall on the other
+      side (bullish: put spread at support; bearish: call spread at resistance),
+      so the trade wins if price simply doesn't break that wall.
+    * Sideways, later expiry, with walls on both sides: iron condor at the walls.
+    * Sideways on expiry day, illiquid chain or poor reward/risk: no trade.
+
+    Stops and targets are underlying levels from the walls and the expected move;
+    option premiums at those levels are Black-Scholes estimates assuming the level
+    is reached halfway through the remaining time. Rule-based and untested.
+    """
+    exp_day = date.fromisoformat(expiry)
+    days_left = (exp_day - now.date()).days
+    same_day = days_left <= 0
+    seconds = (expiry_close(expiry, market) - now).total_seconds()
+    years = max(seconds, 3600) / (365 * 86400)
+    mid_years = max(seconds / 2, 900) / (365 * 86400)
+    atm_iv = atm_implied_volatility(chain, spot)
+    fallback_iv = atm_iv / 100 if atm_iv and atm_iv >= 1 else None
+    strikes = sorted(float(s) for s in chain["strike"].dropna().unique())
+    close_time = "15:00 IST" if market == "India" else "15:30 ET"
+    tenor = "expiry today" if same_day else f"{days_left} day{'s' if days_left != 1 else ''} to expiry"
+    plan = {"action": "NO TRADE", "direction": None, "tenor": tenor, "same_day": same_day,
+            "trade": None, "legs": [], "entry": spot, "stop": None, "target": None,
+            "rr": None, "stop_basis": None, "target_basis": None, "premium": None,
+            "time_stop": None, "reasons": [], "score": bias.get("score"),
+            "condition": None}
+    reasons = plan["reasons"]
+    if not session_open:
+        reasons.append("Market closed — this is a plan for the next session; recheck "
+                       "levels after the open.")
+    score = bias.get("score")
+    if score is None:
+        plan["headline"] = {"Illiquid": "Option market too thin to read",
+                            "OI missing": "Open interest not reported yet"}.get(
+            bias.get("label"), "Not enough option data")
+        return plan
+    if fallback_iv is None and not strikes:
+        plan["headline"] = "No option prices"
+        return plan
+    if bias.get("oi_missing"):
+        reasons.append("Open interest isn't reported yet, so there are no walls: stop and "
+                       "target come from the expected move only.")
+    if not wr["move"].get("band"):
+        plan["headline"] = "No expected move yet — can't place a stop or target"
+        reasons.append("The feed has no implied volatility or at-the-money prices for this "
+                       "expiry yet (common before the U.S. open), so there is no expected "
+                       "move to size the stop and target from. Recheck after the open.")
+        return plan
+    if bias.get("used", 0) < PLAN_MIN_READINGS:
+        plan["headline"] = "Only one reading — not enough to trade on"
+        reasons.append(f"The bias rests on {bias.get('used', 0)} reading "
+                       f"({bias['label']} {score:+d}); a trade needs at least "
+                       f"{PLAN_MIN_READINGS} (e.g. OI and volume, or volume and VWAP).")
+        return plan
+    vw = bias["scores"].get("vwap")
+    direction = ("bull" if score >= BIAS_CUTOFF else "bear" if score <= -BIAS_CUTOFF
+                 else "sideways")
+    plan["direction"] = direction
+    strong = abs(score) >= PLAN_STRONG
+    reasons.append(f"Options bias {score:+d} ({bias['label']}, "
+                   f"{bias['agree']} of {bias['used']} readings agree).")
+
+    if direction == "sideways":
+        plan["headline"] = "Sideways — no directional trade"
+        sup, res = wr["support"], wr["resistance"]
+        if same_day:
+            reasons.append("Expiry is today and there is no direction: bought options lose "
+                           "value by the minute, so there is no trade.")
+            return plan
+        if sup is None or res is None:
+            reasons.append("No put wall and call wall on both sides to sell against.")
+            return plan
+        band = wr["move"]["band"] or 0.02 * spot
+        if min(spot - sup, res - spot) < PLAN_CONDOR_MIN * band:
+            reasons.append(
+                f"The walls ({sup:g} / {res:g}) sit well inside the expected move "
+                f"(±{band:,.2f}), so price is likely to test one of them — selling an iron "
+                "condor there has poor odds.")
+            return plan
+        put_wing, call_wing = _neighbour(strikes, sup, -1), _neighbour(strikes, res, 1)
+        if put_wing is None or call_wing is None:
+            reasons.append("No strike beyond a wall to cap the risk.")
+            return plan
+        legs = [dict(_leg(chain, res, "c", fallback_iv, years, spot), side="sell"),
+                dict(_leg(chain, call_wing, "c", fallback_iv, years, spot), side="buy"),
+                dict(_leg(chain, sup, "p", fallback_iv, years, spot), side="sell"),
+                dict(_leg(chain, put_wing, "p", fallback_iv, years, spot), side="buy")]
+        credit = (legs[0]["premium"] - legs[1]["premium"]
+                  + legs[2]["premium"] - legs[3]["premium"])
+        width = max(call_wing - res, sup - put_wing)
+        if credit <= PLAN_MIN_CREDIT * width:
+            reasons.append(f"The iron condor would collect only {credit:,.2f} on a "
+                           f"{width:,.2f}-wide wing — too little for the risk.")
+            return plan
+        plan.update(
+            action="SELL PREMIUM", trade=(f"Iron condor: sell {res:g} call / buy {call_wing:g} "
+                                          f"call, sell {sup:g} put / buy {put_wing:g} put"),
+            legs=legs, stop=None, target=None,
+            premium={"type": "credit", "entry": credit, "target": credit * 0.5,
+                     "stop": credit * 2, "max_loss": width - credit, "max_gain": credit},
+            time_stop="Close the position by the morning of expiry day if still open.",
+            headline="Sideways — sell premium at the walls")
+        plan["range"] = (sup, res)
+        reasons.append(f"Price is expected to stay between the put wall {sup:g} and the call "
+                       f"wall {res:g}; the condor profits if it does.")
+        reasons.append("Exit if the underlying closes beyond either short strike, or the "
+                       "condor costs twice the credit to buy back.")
+        return plan
+
+    bull = direction == "bull"
+    kind = "c" if bull else "p"
+    name = "CALL" if bull else "PUT"
+    levels = _directional_levels(direction, spot, wr)
+    plan.update(stop=levels["stop"], target=levels["target"], rr=levels["rr"],
+                stop_basis=levels["stop_basis"], target_basis=levels["target_basis"])
+    plan["action"] = "BUY" if bull else "SELL"
+    plan["headline"] = ("Bullish — buy side" if bull else "Bearish — sell side")
+    band = wr["move"]["band"] or 0.02 * spot
+    sign = 1 if bull else -1
+    entry = spot
+    if vw is not None and (vw < 0 if bull else vw > 0) and vwap:
+        # Price is on the wrong side of VWAP. Two ways in: wait for the VWAP cross
+        # (only if there is still room to the target from there), or buy right at
+        # the wall behind price, against VWAP, with VWAP as the first target.
+        target = levels["target"]
+        reward_v = sign * (target - vwap) if target is not None else 0.0
+        risk_v = sign * (vwap - levels["stop"])
+        rr_v = reward_v / risk_v if reward_v > 0 and risk_v > 0 else None
+        behind = wr["support"] if bull else wr["resistance"]
+        side_word, wall_word = ("above", "put") if bull else ("below", "call")
+        if rr_v is not None and rr_v >= PLAN_MIN_RR:
+            entry = vwap
+            plan.update(action="WAIT", entry=vwap, rr=rr_v,
+                        condition=f"Enter only after price moves back {side_word} VWAP "
+                                  f"{vwap:,.2f}.")
+            reasons.append(f"Options lean {'bullish' if bull else 'bearish'}, but price is on "
+                           "the wrong side of VWAP — sellers control the day until it "
+                           f"crosses. From VWAP there is still room: reward/risk {rr_v:.1f}.")
+        elif behind is not None and abs(spot - behind) <= PLAN_NEAR_WALL * band:
+            stop = behind - sign * PLAN_STOP_BUFFER * band
+            first = vwap if target is None or sign * (target - vwap) > 0 else target
+            risk = abs(spot - stop)
+            rr = abs(first - spot) / risk if risk > 0 else None
+            plan.update(stop=stop, target=first, rr=rr,
+                        stop_basis=f"{'below' if bull else 'above'} the {wall_word} wall "
+                                   f"{behind:,.2f}",
+                        target_basis="VWAP — the first hurdle" if first == vwap
+                        else levels["target_basis"])
+            if rr is not None and rr >= PLAN_MIN_RR:
+                plan["condition"] = (
+                    f"Counter-VWAP entry at the {wall_word} wall {behind:g}: price is still "
+                    f"{'below' if bull else 'above'} VWAP, so use half size and exit on a close "
+                    f"{'below' if bull else 'above'} {stop:,.2f}.")
+                plan["headline"] += f" — entry at the {wall_word} wall, against VWAP"
+                reasons.append(
+                    f"Waiting for the VWAP cross ({vwap:,.2f}) would leave too little room to "
+                    f"the target, but price is sitting on the {wall_word} wall {behind:g}: "
+                    "buying here keeps the stop tight, with VWAP as the first target.")
+            else:
+                plan["action"] = "NO TRADE"
+                plan["headline"] += " — no clean entry"
+                reasons.append(f"Even from the {wall_word} wall, reward/risk to VWAP is "
+                               f"{0 if rr is None else rr:.1f} (needs {PLAN_MIN_RR}).")
+                return plan
+        else:
+            plan.update(action="NO TRADE", entry=vwap, rr=rr_v)
+            plan["headline"] += " — no clean entry"
+            where = ("at or past" if rr_v is None else f"too close to (reward/risk {rr_v:.1f})")
+            reasons.append(
+                f"Price is on the wrong side of VWAP {vwap:,.2f}, and VWAP is {where} the "
+                f"target {target:,.2f}." if target is not None else
+                f"Price is on the wrong side of VWAP {vwap:,.2f} and there is no target.")
+            reasons.append(
+                "Waiting for the VWAP cross would mean entering with nothing left to gain, "
+                f"and price isn't close enough to the {wall_word} wall"
+                + (f" {behind:g}" if behind is not None else "")
+                + " for a tight-stop entry. Recheck if price pulls back to the wall or VWAP "
+                  "moves.")
+            return plan
+    elif levels["rr"] is None or levels["rr"] < PLAN_MIN_RR:
+        plan["action"] = "NO TRADE"
+        rr_text = "n/a" if levels["rr"] is None else f"{levels['rr']:.1f}"
+        reasons.append(f"Reward/risk is {rr_text} (needs {PLAN_MIN_RR}): the next "
+                       f"{'resistance' if bull else 'support'} is too close to the stop.")
+        if levels["target"] is not None and levels["next"] is not None:
+            reasons.append(
+                f"What would change it: a {'close above' if bull else 'close below'} "
+                f"{levels['target']:,.2f} ({levels['target_basis']}) clears the way to "
+                f"{levels['next']:,.2f} ({levels['next_basis']}) — recheck the plan then.")
+        plan["headline"] += " — but no room to the target"
+        return plan
+
+    atm = atm_strike(pd.Series(strikes), entry)
+    sell_side = (not same_day and not strong and days_left <= PLAN_LONG_DAYS)
+    wall = wr["support"] if bull else wr["resistance"]
+    if sell_side and wall is not None and abs(spot - wall) < PLAN_SPREAD_MIN * band:
+        reasons.append(f"The {'put' if bull else 'call'} wall {wall:g} is too close to spot "
+                       "to sell a spread at it, so the plan buys an option instead.")
+        sell_side = False
+    if sell_side and wall is not None:
+        wing = _neighbour(strikes, wall, -1 if bull else 1)
+        if wing is not None:
+            short = _leg(chain, wall, "p" if bull else "c", fallback_iv, years, spot)
+            long = _leg(chain, wing, "p" if bull else "c", fallback_iv, years, spot)
+            credit = short["premium"] - long["premium"]
+            width = abs(wall - wing)
+            if credit > PLAN_MIN_CREDIT * width:
+                other = "PUT" if bull else "CALL"
+                plan.update(
+                    trade=f"Sell {wall:g} {other} / buy {wing:g} {other} (credit spread)",
+                    legs=[dict(short, side="sell"), dict(long, side="buy")],
+                    premium={"type": "credit", "entry": credit, "target": credit * 0.5,
+                             "stop": min(credit * 2, width), "max_loss": width - credit,
+                             "max_gain": credit},
+                    time_stop="Close by the morning of expiry day if still open.")
+                reasons.append(
+                    f"Moderate bias with {days_left} days left: selling the "
+                    f"{'put' if bull else 'call'} spread at the "
+                    f"{'put' if bull else 'call'} wall {wall:g} profits if price simply "
+                    f"stays {'above' if bull else 'below'} it, and time decay works for you.")
+                reasons.append(f"Exit if the underlying closes {'below' if bull else 'above'} "
+                               f"{plan['stop']:,.2f} or the spread costs twice the credit.")
+                return plan
+    # Buy premium: ATM on expiry day, one strike in the money otherwise.
+    if same_day:
+        strike = atm
+        reasons.append("Expiry is today: buy the at-the-money option for a quick move. "
+                       f"Time decay is fastest now — exit by {close_time} whatever happens.")
+        time_stop = f"Exit by {close_time} today, target or not."
+    else:
+        strike = _neighbour(strikes, atm, -1 if bull else 1) or atm
+        why = ("strong bias" if strong else f"{days_left} days left")
+        reasons.append(f"{why.capitalize()}: buy one strike in the money — it moves more "
+                       "with the underlying and loses less to time decay than an "
+                       "out-of-the-money option.")
+        half = max(1, days_left // 2)
+        time_stop = (f"If the target isn't reached within {half} day{'s' if half != 1 else ''}, "
+                     "exit — time decay speeds up near expiry.")
+    leg = _leg(chain, strike, kind, fallback_iv, years, spot)
+    if entry != spot:      # WAIT: price the option at the trigger, not at today's spot
+        leg = dict(leg, premium=bs_price(entry, strike, years, leg["iv"], kind),
+                   estimated=True, at_trigger=True)
+    if leg.get("stale"):
+        reasons.append(f"The last trade in the {strike:g} {name.lower()} "
+                       f"({leg['last']:,.2f}) is out of line with the current price, so the "
+                       "premium shown is a model estimate — use the live bid/ask.")
+    entry_prem = leg["premium"]
+    # Model premiums at the stop and target, assuming the level is reached halfway
+    # through the time left.
+    p_target = bs_price(plan["target"], strike, mid_years, leg["iv"], kind)
+    p_stop = min(bs_price(plan["stop"], strike, mid_years, leg["iv"], kind), entry_prem)
+    entry = entry_prem
+    floor = entry * (1 - PLAN_MAX_PREMIUM_LOSS)
+    if p_stop < floor:
+        reasons.append(f"Premium stop {floor:,.2f} (−{PLAN_MAX_PREMIUM_LOSS:.0%}): the option "
+                       "would be nearly worthless by the time the underlying reached its "
+                       "stop, so cut it on the premium first.")
+        p_stop = floor
+    plan.update(trade=f"Buy {strike:g} {name}", legs=[dict(leg, side="buy")],
+                premium={"type": "debit", "entry": entry, "target": p_target,
+                         "stop": p_stop, "max_loss": entry - p_stop, "max_gain": None,
+                         "worst_case": entry},
+                time_stop=time_stop)
+    reasons.append(f"Target {plan['target']:,.2f} ({plan['target_basis']}); "
+                   f"stop {plan['stop']:,.2f} ({plan['stop_basis']}); "
+                   f"reward/risk {plan['rr']:.1f}.")
+    return plan

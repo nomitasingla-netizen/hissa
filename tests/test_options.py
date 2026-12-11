@@ -203,6 +203,22 @@ class OptionChainTests(unittest.TestCase):
         bear = base.assign(p_chg_oi=1_000.0, c_chg_oi=6_000.0)
         self.assertAlmostEqual(opt.options_bias(bear, 442, 10)["scores"]["pcr_chg_oi"], -0.5)
 
+    def test_options_bias_with_unreported_oi_uses_volume(self):
+        # Yahoo before the U.S. open: zero OI everywhere but real volume.
+        pre_open = pd.DataFrame({"strike": [445.0, 450.0, 455.0], "c_oi": [0, 0, 0],
+                                 "p_oi": [0, 0, 0], "c_volume": [9000, 12000, 8000],
+                                 "p_volume": [4000, 6000, 3000],
+                                 "c_chg_oi": [-5000.0] * 3, "p_chg_oi": [-4000.0] * 3})
+        out = opt.options_bias(pre_open, 450, 10)
+        self.assertTrue(out["oi_missing"])
+        self.assertNotEqual(out["label"], "Illiquid")
+        self.assertIsNone(out["scores"]["pcr_oi"])
+        self.assertIsNone(out["scores"]["pcr_chg_oi"])
+        self.assertEqual(out["scores"]["pcr_vol"], -1.0)
+        self.assertEqual(out["label"], "Bearish")
+        quiet = pre_open.assign(c_volume=[1, 0, 0], p_volume=[0, 1, 0])
+        self.assertEqual(opt.options_bias(quiet, 450, 10)["label"], "OI missing")
+
     def test_options_bias_refuses_illiquid_chains(self):
         # NIFTYNXT50-like: single-digit OI per strike must not read as -100 bearish.
         thin = pd.DataFrame({"strike": [72000.0, 72500.0, 73000.0, 73500.0],
@@ -324,7 +340,8 @@ class OptionChainTests(unittest.TestCase):
             self.assertTrue(any("Source: NSE" in caption.value for caption in tab.caption))
             metrics = {metric.label: metric.value for metric in tab.metric}
             self.assertEqual(metrics["PCR (Volume)"], "1.29")
-            self.assertEqual(metrics["Option signal"], "—")
+            self.assertEqual(metrics["PCR signal"], "—")
+            self.assertTrue(any("Trade plan" in text.value for text in tab.markdown))
             chain_tables = [d.value for d in tab.dataframe if "Last" in getattr(d.value, "columns", [])]
             self.assertIn(-7, chain_tables[0]["Change in OI"].tolist())
             self.assertTrue(any("Weekly range" in text.value for text in tab.markdown))
@@ -365,6 +382,136 @@ class OptionChainTests(unittest.TestCase):
                                  datetime(2026, 12, 4, 10, 0), root)
             self.assertEqual(log["pcr_vol"].tolist(), [1.3])
             self.assertEqual(len(opt.load_log("SMH", "2026-12-18", root)), 2)
+
+
+class TradePlanTests(unittest.TestCase):
+    NOW = datetime(2026, 12, 11, 10, 0, tzinfo=opt.MARKET_TZ)
+
+    def chain(self, days):
+        strikes = [float(k) for k in range(88, 113)]
+        years = days / 365 if days else 6 / (24 * 365)
+        rows = []
+        for k in strikes:
+            rows.append({"strike": k, "c_oi": 1000, "p_oi": 1000, "c_volume": 100,
+                         "p_volume": 100, "c_iv": 0.3, "p_iv": 0.3,
+                         "c_last": round(opt.bs_price(100, k, years, 0.3, "c"), 2) or None,
+                         "p_last": round(opt.bs_price(100, k, years, 0.3, "p"), 2) or None})
+        return pd.DataFrame(rows)
+
+    @staticmethod
+    def wr(sup=97.0, res=106.0, band=8.0, pins=()):
+        return {"support": sup, "resistance": res, "support_major": sup,
+                "resistance_major": res, "pins": list(pins), "move": {"band": band}}
+
+    @staticmethod
+    def bias(score, used=3, vwap=1.0):
+        label = "Bullish" if score >= 25 else "Bearish" if score <= -25 else "Sideways"
+        return {"score": score, "label": label, "agree": used, "used": used,
+                "scores": {"vwap": vwap}}
+
+    def plan(self, score, expiry="2026-12-16", days=5, wr=None, **bias_kw):
+        return opt.trade_plan(self.chain(days), 100.0, expiry, self.NOW,
+                              self.bias(score, **bias_kw), wr or self.wr(), vwap=99.0)
+
+    def test_black_scholes_put_call_parity(self):
+        c = opt.bs_price(100, 95, 0.1, 0.25, "c")
+        p = opt.bs_price(100, 95, 0.1, 0.25, "p")
+        self.assertAlmostEqual(c - p, 5.0, places=6)
+        self.assertEqual(opt.bs_price(100, 95, 0, 0.25, "c"), 5.0)
+
+    def test_expiry_today_buys_the_atm_option_with_a_time_stop(self):
+        plan = self.plan(60, expiry="2026-12-11", days=0)
+        self.assertEqual(plan["action"], "BUY")
+        self.assertEqual(plan["trade"], "Buy 100 CALL")
+        self.assertIn("15:30 ET", plan["time_stop"])
+        self.assertAlmostEqual(plan["stop"], 96.2)
+        self.assertEqual(plan["target"], 106.0)
+        pr = plan["premium"]
+        self.assertGreaterEqual(pr["stop"], pr["entry"] * 0.5 - 1e-9)
+        self.assertGreater(pr["target"], pr["entry"])
+
+    def test_later_expiry_strong_bias_buys_one_strike_in_the_money(self):
+        self.assertEqual(self.plan(60)["trade"], "Buy 99 CALL")
+        bear = self.plan(-60, wr=self.wr(sup=94.0, res=103.0), vwap=-1.0)
+        self.assertEqual((bear["action"], bear["trade"]), ("SELL", "Buy 101 PUT"))
+
+    def test_later_expiry_moderate_bias_sells_a_spread_at_the_wall(self):
+        plan = self.plan(35)
+        self.assertEqual(plan["action"], "BUY")
+        self.assertEqual(plan["trade"], "Sell 97 PUT / buy 96 PUT (credit spread)")
+        pr = plan["premium"]
+        self.assertEqual(pr["type"], "credit")
+        self.assertAlmostEqual(pr["max_loss"], 1 - pr["entry"])
+        # Wall too close to spot to sell against: buy the option instead.
+        close = self.plan(35, wr=self.wr(sup=99.0, res=106.0, band=8.0))
+        self.assertTrue(close["trade"] is None or close["trade"].startswith("Buy"))
+
+    def test_stop_is_capped_at_half_the_expected_move(self):
+        plan = self.plan(60, wr=self.wr(sup=93.0, res=110.0, band=8.0))
+        self.assertAlmostEqual(plan["stop"], 96.0)
+        self.assertIn("farther", plan["stop_basis"])
+
+    def test_price_on_wrong_side_of_vwap_waits_when_vwap_leaves_room(self):
+        plan = self.plan(60, vwap=-1.0)      # VWAP 99, target 106, stop 96.2
+        self.assertEqual(plan["action"], "WAIT")
+        self.assertIn("above VWAP 99.00", plan["condition"])
+        self.assertEqual(plan["entry"], 99.0)
+        self.assertAlmostEqual(plan["rr"], 7 / 2.8)
+        self.assertEqual(plan["trade"], "Buy 98 CALL")   # one strike ITM of the trigger
+        self.assertTrue(plan["legs"][0]["at_trigger"])
+
+    def run_vwap(self, vwap, wr):
+        return opt.trade_plan(self.chain(5), 100.0, "2026-12-16", self.NOW,
+                              self.bias(60, vwap=-1.0), wr, vwap=vwap)
+
+    def test_vwap_at_the_target_is_no_trade_unless_price_sits_on_the_wall(self):
+        # SMH case: VWAP 105.9 vs target 106 — waiting for VWAP leaves nothing.
+        plan = self.run_vwap(105.9, self.wr(sup=97.0, res=106.0))
+        self.assertEqual(plan["action"], "NO TRADE")
+        self.assertTrue(any("nothing left to gain" in r for r in plan["reasons"]))
+        # Same, but price is on the put wall: tight-stop entry with VWAP as target.
+        plan = self.run_vwap(105.9, self.wr(sup=99.0, res=106.0))
+        self.assertEqual(plan["action"], "BUY")
+        self.assertAlmostEqual(plan["stop"], 98.2)
+        self.assertEqual(plan["target"], 105.9)
+        self.assertIn("half size", plan["condition"])
+        self.assertEqual(plan["entry"], 100.0)
+
+    def test_stale_last_price_is_replaced_by_the_model(self):
+        chain = self.chain(5)
+        chain.loc[chain["strike"] == 99, "c_last"] *= 3
+        plan = opt.trade_plan(chain, 100.0, "2026-12-16", self.NOW, self.bias(60),
+                              self.wr(), vwap=99.0)
+        leg = plan["legs"][0]
+        self.assertTrue(leg["stale"])
+        self.assertAlmostEqual(leg["premium"],
+                               opt.bs_price(100, 99, (opt.expiry_close("2026-12-16") -
+                                                      self.NOW).total_seconds() / (365 * 86400),
+                                            0.3, "c"), places=4)
+        # At the 106 target a 99 call is worth ~intrinsic 7; scaling to the stale
+        # last price (3x) would have tripled that.
+        self.assertGreaterEqual(plan["premium"]["target"], 7.0)
+        self.assertLess(plan["premium"]["target"], 8.0)
+
+    def test_no_trade_cases(self):
+        self.assertEqual(self.plan(80, used=1)["action"], "NO TRADE")
+        tight = self.plan(60, wr=self.wr(sup=97.0, res=101.5))
+        self.assertEqual(tight["action"], "NO TRADE")
+        self.assertTrue(any("What would change it" in r and "101.50 (call wall) clears the "
+                            "way to 108.00 (expected-move edge)" in r for r in tight["reasons"]))
+        illiquid = opt.trade_plan(self.chain(5), 100.0, "2026-12-16", self.NOW,
+                                  {"score": None, "label": "Illiquid"}, self.wr())
+        self.assertEqual(illiquid["action"], "NO TRADE")
+        self.assertEqual(self.plan(5, expiry="2026-12-11", days=0)["action"], "NO TRADE")
+        no_move = self.plan(60, wr=dict(self.wr(), move={"band": None}))
+        self.assertEqual(no_move["action"], "NO TRADE")
+        self.assertIn("No expected move", no_move["headline"])
+
+    def test_sideways_iron_condor_needs_walls_outside_half_the_move(self):
+        condor = self.plan(5, wr=self.wr(sup=95.0, res=105.0))
+        self.assertEqual(condor["action"], "SELL PREMIUM")
+        self.assertIn("sell 105 call / buy 106 call, sell 95 put / buy 94 put", condor["trade"])
+        self.assertEqual(self.plan(5)["action"], "NO TRADE")   # walls 97/106 vs ±8 move
 
 
 if __name__ == "__main__":

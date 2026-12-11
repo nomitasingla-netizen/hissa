@@ -2595,18 +2595,18 @@ def _render_weekly_range(ticker: str, expiries: tuple, market: str, log_it: bool
         if log_it and optmod.oi_is_reliable(chain):
             optmod.save_strike_snapshot(snap, expiry, chain, now)
         chain = optmod.add_change_in_oi(chain, baseline)
-        if not optmod.oi_is_reliable(chain):
-            st.warning("Yahoo is reporting little or no open interest for this expiry right now, "
-                       "so the walls below are unreliable until it refreshes.")
     wr = optmod.weekly_range(chain, float(spot), expiry, now, market)
-    _illiquid_range_warning(chain, float(spot), wr)
+    _illiquid_range_warning(chain, float(spot), wr, market)
     _range_view(wr, float(spot), "this week", key="weekly")
 
 
-def _illiquid_range_warning(chain, spot: float, wr: dict) -> None:
+def _illiquid_range_warning(chain, spot: float, wr: dict, market: str = "US") -> None:
     width = max(wr["move"]["band"] or 0.05 * spot, 0.02 * spot)
     liq = optmod.near_spot_liquidity(chain, spot, width)
-    if liq["oi"] < optmod.BIAS_MIN_OI:
+    if not optmod.oi_is_reliable(chain, market):
+        st.warning("Open interest isn't reported for this expiry yet, so there are no walls "
+                   "or pin below — only the expected-move band from option prices.")
+    elif liq["oi"] < optmod.BIAS_MIN_OI:
         st.warning(
             f"Thin option market: only {liq['oi']:,.0f} contracts of open interest near "
             "spot, so the walls and pin below are a few contracts each and don't mark real "
@@ -2733,6 +2733,11 @@ def _bias_gauge(bias: dict) -> None:
 
 def _render_bias(bias: dict, spot: float) -> None:
     sc = bias["scores"]
+    if bias["label"] == "OI missing":
+        st.info("The feed hasn't reported open interest for this expiry yet (Yahoo shows "
+                "zero OI before the U.S. open and often on expiry day), and there isn't "
+                "enough volume to read a bias from. Check again after the open.")
+        return
     if bias["label"] == "Illiquid":
         liq = bias["liquidity"]
         st.warning(
@@ -2781,6 +2786,9 @@ def _render_bias(bias: dict, spot: float) -> None:
     c[4].metric("Price vs VWAP", "Above" if vw and vw > 0 else "Below" if vw else "—",
                 None if vw is None else ("+ bullish" if vw > 0 else "- bearish"),
                 delta_color="normal", help="Whether price action agrees with the options reading.")
+    if bias.get("oi_missing"):
+        st.caption("⚠️ Open interest isn't reported yet, so this reading uses volume "
+                   "(and VWAP) only — before the open that is the previous session's volume.")
     st.caption(f"Readings use strikes within ±{bias['width']:,.2f} of spot (the expected move), so "
                "distant hedges don't swamp them. This reads current positioning — it is not a "
                "tested forecast, and PCR can stay extreme while price keeps trending. "
@@ -2797,11 +2805,18 @@ _MARKER_STYLE = {   # kind -> (band colour, band opacity, label colour)
 
 
 def _oi_chart(view: pd.DataFrame, full: pd.DataFrame, spot: float, atm: float,
-              oi_long: pd.DataFrame):
-    """OI-by-strike bars with pins, nearest walls and largest walls marked."""
+              oi_long: pd.DataFrame, measure: str = "oi"):
+    """OI-by-strike bars with pins, nearest walls and largest walls marked.
+
+    measure="volume" draws volume instead (used when the feed reports no OI);
+    the wall/pin markers are OI-based, so they are left off then.
+    """
     import altair as alt
+    y_title = "OI" if measure == "oi" else "Volume"
     shown = set(view["strike"])
-    marks = pd.DataFrame([m for m in optmod.strike_markers(full, spot) if m["strike"] in shown])
+    marks = (pd.DataFrame([m for m in optmod.strike_markers(full, spot)
+                           if m["strike"] in shown])
+             if measure == "oi" else pd.DataFrame())
     top = float(oi_long["OI"].max() or 1)
     x = alt.X("strike:O", title="Strike", sort="ascending")
     y_scale = alt.Scale(domain=[0, top * 1.25])
@@ -2821,7 +2836,7 @@ def _oi_chart(view: pd.DataFrame, full: pd.DataFrame, spot: float, atm: float,
             x=x, color=alt.Color("band:N", scale=None),
             opacity=alt.Opacity("opacity:Q", scale=None), tooltip=tip))
     layers.append(alt.Chart(oi_long).mark_bar().encode(
-        x=x, y=alt.Y("OI:Q", scale=y_scale, title="OI"),
+        x=x, y=alt.Y("OI:Q", scale=y_scale, title=y_title),
         color=alt.Color("side:N", scale=alt.Scale(range=["#2e9e4f", "#7a1f2b"])),
         xOffset="side:N", tooltip=["strike", "side", alt.Tooltip("OI:Q", format=",")]))
     spot_df = pd.DataFrame({"strike": [atm], "y": [top * 1.17], "label": ["Spot"]})
@@ -2829,13 +2844,111 @@ def _oi_chart(view: pd.DataFrame, full: pd.DataFrame, spot: float, atm: float,
                                                strokeDash=[6, 3]).encode(x=x))
     layers.append(alt.Chart(spot_df).mark_text(color="#1f5fbf", fontWeight="bold",
                                                fontSize=12, dx=18).encode(
-        x=x, y=alt.Y("y:Q", scale=y_scale, title="OI"), text="label:N"))
+        x=x, y=alt.Y("y:Q", scale=y_scale, title=y_title), text="label:N"))
     if not marks.empty:
         layers.append(alt.Chart(marks).mark_text(fontWeight="bold", fontSize=12, dy=-9).encode(
-            x=x, y=alt.Y("top:Q", scale=y_scale, title="OI"), text="label:N",
+            x=x, y=alt.Y("top:Q", scale=y_scale, title=y_title), text="label:N",
             color=alt.Color("ink:N", scale=None)))
     return alt.layer(*layers).resolve_scale(color="independent")
 
+
+
+_PLAN_STYLE = {   # action -> (colour, icon, label)
+    "BUY": ("#2e9e4f", "🟢", "BUY — bullish"),
+    "SELL": ("#d9412b", "🔴", "SELL — bearish"),
+    "WAIT": ("#e0a800", "⏳", "WAIT — not triggered yet"),
+    "SELL PREMIUM": ("#e0a800", "🟡", "SIDEWAYS — sell premium"),
+    "NO TRADE": ("#6b7280", "⚪", "NO TRADE"),
+}
+
+
+def _render_trade_plan(plan: dict, ticker: str, expiry: str, market: str) -> None:
+    """Direction, option trade, stop and target from optmod.trade_plan."""
+    cur = "₹" if market == "India" else "$"
+    st.markdown(f"#### 🎯 Trade plan — {ticker} · expiry {expiry} ({plan['tenor']})")
+    colour, icon, label = _PLAN_STYLE.get(plan["action"], _PLAN_STYLE["NO TRADE"])
+    if plan["action"] == "WAIT":
+        label = "WAIT — " + ("bullish" if plan["direction"] == "bull" else "bearish") + \
+            ", entry not triggered"
+    trade = plan["trade"] or "No position"
+    cond = (f"<div style='margin-top:4px'>⏳ {plan['condition']}</div>"
+            if plan.get("condition") else "")
+    st.markdown(
+        f"<div style='border-left:6px solid {colour};background:{colour}22;padding:10px 14px;"
+        f"border-radius:6px'><div style='font-size:1.4rem;font-weight:700;color:{colour}'>"
+        f"{icon} {label}</div><div style='margin-top:2px'>{plan.get('headline', '')}</div>"
+        f"<div style='font-size:1.1rem;font-weight:600;margin-top:6px'>{trade}</div>{cond}</div>",
+        unsafe_allow_html=True)
+    if plan["stop"] is not None and plan["target"] is not None and plan["rr"] is not None:
+        c = st.columns(4)
+        c[0].metric("Underlying entry", f"{plan['entry']:,.2f}",
+                    help="Current price, or for WAIT the VWAP level that triggers the entry. "
+                         "Stop, target and reward/risk are measured from here.")
+        c[1].metric("Stop (underlying)", f"{plan['stop']:,.2f}",
+                    f"{(plan['stop'] / plan['entry'] - 1) * 100:+.2f}%", delta_arrow="off",
+                    delta_color="off", help=plan["stop_basis"])
+        c[2].metric("Target (underlying)", f"{plan['target']:,.2f}",
+                    f"{(plan['target'] / plan['entry'] - 1) * 100:+.2f}%", delta_arrow="off",
+                    delta_color="off", help=plan["target_basis"])
+        c[3].metric("Reward / risk", f"{plan['rr']:.1f}",
+                    help=f"Distance to target ÷ distance to stop. Needs "
+                         f"{optmod.PLAN_MIN_RR} or more to trade.")
+    pr = plan.get("premium")
+    if pr:
+        c = st.columns(4)
+        if pr["type"] == "debit":
+            c[0].metric("Option entry (premium)", f"{cur}{pr['entry']:,.2f}",
+                        help="Last traded premium, or a model estimate when the last trade is "
+                             "stale or the entry waits for a trigger — check the live bid/ask.")
+            c[1].metric("Premium stop", f"{cur}{pr['stop']:,.2f}",
+                        f"{(pr['stop'] / pr['entry'] - 1) * 100:+.0f}%", delta_arrow="off",
+                        help="Exit when the option falls to this or the underlying hits its "
+                             "stop, whichever comes first (estimate).")
+            c[2].metric("Premium target", f"{cur}{pr['target']:,.2f}",
+                        f"{(pr['target'] / pr['entry'] - 1) * 100:+.0f}%", delta_arrow="off",
+                        help="Estimated premium when the underlying reaches its target, "
+                             "assuming it gets there halfway through the time left.")
+            c[3].metric("Risk per unit", f"{cur}{pr['max_loss']:,.2f}",
+                        help=f"Entry minus premium stop. Worst case (a gap through the stop) "
+                             f"is the whole premium, {cur}{pr['entry']:,.2f}. Multiply by the "
+                             "lot size / contract multiplier.")
+        else:
+            c[0].metric("Credit received", f"{cur}{pr['entry']:,.2f}",
+                        help="Net premium collected (last traded prices).")
+            c[1].metric("Take profit: buy back at", f"{cur}{pr['target']:,.2f}",
+                        help="Close once half the credit is earned.")
+            c[2].metric("Stop: buy back at", f"{cur}{pr['stop']:,.2f}",
+                        help="Close if the spread costs this much — or the underlying "
+                             "closes beyond a short strike.")
+            c[3].metric("Max loss per unit", f"{cur}{pr['max_loss']:,.2f}",
+                        help="Spread width minus credit, if held to expiry beyond the wing. "
+                             "Multiply by the lot size / contract multiplier.")
+        legs = pd.DataFrame([{
+            "Side": leg["side"].upper(), "Option": "CALL" if leg["kind"] == "c" else "PUT",
+            "Strike": leg["strike"], "Premium": leg["premium"],
+            "IV %": leg["iv"] * 100 if leg["iv"] else None,
+            "Price source": ("model estimate at the entry trigger" if leg.get("at_trigger")
+                             else "model estimate (last trade looks stale)" if leg.get("stale")
+                             else "model estimate" if leg["estimated"] else "last traded"),
+        } for leg in plan["legs"]])
+        st.dataframe(legs, hide_index=True, use_container_width=True,
+                     height=38 + 35 * len(legs),
+                     column_config={
+                         "Premium": st.column_config.NumberColumn(format=f"{cur}%.2f"),
+                         "IV %": st.column_config.NumberColumn(format="%.1f"),
+                         "Strike": st.column_config.NumberColumn(format="%g")})
+    if plan.get("time_stop"):
+        st.markdown(f"**Time stop:** {plan['time_stop']}")
+    if plan["reasons"]:
+        st.markdown("**Why:**\n" + "\n".join(f"- {r}" for r in plan["reasons"]))
+    st.caption(
+        "How the option is chosen: expiry today → buy the at-the-money call/put (only a quick "
+        "move pays; exit before the close). Later expiry with a strong bias (±50) or more "
+        f"than {optmod.PLAN_LONG_DAYS} days left → buy one strike in the money. Later expiry "
+        "with a moderate bias → sell a credit spread at the wall on the other side. Sideways "
+        "with walls outside half the expected move → iron condor. Rule-based and **not "
+        "backtested**; premiums are last-traded prices and model estimates, so check the live "
+        "bid/ask, and size for the lot. Educational, not investment advice.")
 
 
 def _render_option_chain(ticker: str, expiry: str, n_strikes: int, log_it: bool,
@@ -2870,11 +2983,13 @@ def _render_option_chain(ticker: str, expiry: str, n_strikes: int, log_it: bool,
     s_win = optmod.summarize(view, spot, vwap)
     s_all = optmod.summarize(full, spot, vwap)
     exp_range = optmod.weekly_range(full, spot, expiry, now, market)
-    bias = optmod.options_bias(full, spot, exp_range["move"]["band"], vwap)
+    bias = optmod.options_bias(full, spot, exp_range["move"]["band"], vwap, market)
     s_win["bias_score"] = bias["score"]
     session_open = (optmod.nse_session_is_open(source_timestamp, now) if market == "India"
                     else optmod.us_session_is_open(now))
-    oi_ok = optmod.oi_is_reliable(chain)
+    plan = optmod.trade_plan(full, float(spot), expiry, now, bias, exp_range, vwap,
+                             market, session_open)
+    oi_ok = optmod.oi_is_reliable(chain, market)
     if log_it and market == "US" and oi_ok:
         # Only a chain with real OI may become tomorrow's change-in-OI baseline.
         optmod.save_strike_snapshot(snapshot_ticker, expiry, chain, now)
@@ -2932,11 +3047,13 @@ def _render_option_chain(ticker: str, expiry: str, n_strikes: int, log_it: bool,
                      "(PCR above 1.2), calls added · puts cut as bearish (PCR below 0.8).")
     pain = optmod.max_pain(full)
     k[5].metric("Max pain", f"{pain:,.2f}" if pain else "—")
-    k[6].metric("Option signal", {"BUY": "🟢 BUY", "SELL": "🔴 SELL",
-                                  "NEUTRAL": "⚪ NEUTRAL"}.get(s_win["signal"], "—"),
-                help=f"Based on {'change-in-OI' if s_win['signal_basis'] == 'ΔOI' else 'volume'} "
-                     "PCR and price vs VWAP."
+    k[6].metric("PCR signal", {"BUY": "🟢 BUY", "SELL": "🔴 SELL",
+                               "NEUTRAL": "⚪ NEUTRAL"}.get(s_win["signal"], "—"),
+                help=f"Quick read from {'change-in-OI' if s_win['signal_basis'] == 'ΔOI' else 'volume'} "
+                     "PCR and price vs VWAP only. The Trade plan below combines all readings "
+                     "with walls, expected move and time to expiry."
                      + ("" if session_open else " Market closed: last-session values."))
+    _render_trade_plan(plan, ticker, expiry, market)
     atm_iv = optmod.atm_implied_volatility(full, spot)
     st.markdown("#### IV strategy guide")
     iv_cols = st.columns([1, 3])
@@ -3052,12 +3169,22 @@ def _render_option_chain(ticker: str, expiry: str, n_strikes: int, log_it: bool,
         .encode(y="y:Q"),
         use_container_width=True)
 
-    oi_long = view.melt("strike", ["c_oi", "p_oi"], "side", "OI")
-    oi_long["side"] = oi_long["side"].map({"c_oi": "Call OI", "p_oi": "Put OI"})
+    # Without reported OI the OI bars are all zero; show volume so the chart still
+    # says where trading is concentrated. The column stays named "OI" for the chart.
+    measure = "oi" if oi_ok else "volume"
+    cols = {"oi": ["c_oi", "p_oi"], "volume": ["c_volume", "p_volume"]}[measure]
+    oi_long = view.melt("strike", cols, "side", "OI")
+    oi_long["side"] = oi_long["side"].map(dict(zip(
+        cols, ["Call OI", "Put OI"] if measure == "oi" else ["Call volume", "Put volume"])))
     st.markdown(f"#### 🧭 Options bias — expiry {expiry}")
     _render_bias(bias, spot)
-    st.markdown(f"**Open interest by strike** (ATM {atm:,.2f})")
-    st.altair_chart(_oi_chart(view, full, spot, atm, oi_long), use_container_width=True)
+    if measure == "oi":
+        st.markdown(f"**Open interest by strike** (ATM {atm:,.2f})")
+    else:
+        st.markdown(f"**Volume by strike** (ATM {atm:,.2f}) — open interest isn't reported "
+                    "yet, so walls and pins can't be marked; volume shows where trading was.")
+    st.altair_chart(_oi_chart(view, full, spot, atm, oi_long, measure),
+                    use_container_width=True)
     st.markdown(
         "<span style='background:rgba(224,168,0,.35);padding:1px 6px;border-radius:4px'>"
         "<b>PIN</b></span> matched call and put OI — a magnet near expiry, not a wall &nbsp;·&nbsp; "
@@ -3073,7 +3200,7 @@ def _render_option_chain(ticker: str, expiry: str, n_strikes: int, log_it: bool,
     st.markdown(f"#### 📐 Range to expiry {expiry}")
     st.caption(f"Same method as the weekly range, on the expiry selected above "
                f"(about {sessions} trading session{'s' if sessions != 1 else ''} to go).")
-    _illiquid_range_warning(full, float(spot), exp_range)
+    _illiquid_range_warning(full, float(spot), exp_range, market)
     _range_view(exp_range, float(spot), "by this expiry", key="expiry")
 
 
